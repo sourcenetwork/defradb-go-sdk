@@ -1,282 +1,365 @@
-package defra
+// Copyright 2026 Democratized Data Foundation
+//
+// Use of this software is governed by the Business Source License
+// included in the file licenses/BSL.txt.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0, included in the file
+// licenses/APL.txt.
 
-/*
-#include <stdlib.h>
-#include "defra.h"
-*/
-import "C"
+package defradb
 
 import (
-	"context"
 	"encoding/json"
-	"fmt"
+	"strings"
 
-	"github.com/sourcenetwork/defradb/acp/identity"
-	"github.com/sourcenetwork/defradb/client"
-	"github.com/sourcenetwork/defradb/client/options"
-	"github.com/sourcenetwork/immutable"
-	lensmodel "github.com/sourcenetwork/lens/host-go/config/model"
+	"github.com/sourcenetwork/defradb-go-sdk/internal/capi"
 )
 
-// store is what a database and a transaction both offer, Go's `client.Store`,
-// in the transaction txn names when it is set. Methods the Rust SDK does not
-// offer return ErrNotSupported.
+// store holds the methods a Node and a Transaction share. The C API takes a
+// node's or a transaction's handle alike, so the methods are written once
+// here and promoted to both types. The field is unexported: callers see the
+// methods, never the embedding.
 type store struct {
-	ptr C.uintptr_t
-	txn string
-	// self is the node's own identity, nil when it has none.
-	self identity.Identity
+	handle uintptr
 }
 
-// AddCollection adds the collections the GraphQL SDL describes.
-func (s *store) AddCollection(
-	ctx context.Context,
-	sdl string,
-	opts ...options.Enumerable[options.AddCollectionOptions],
-) ([]client.CollectionVersion, error) {
-	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	var raw string
-	var err error
-	if s.txn != "" {
-		raw, err = result(C.add_schema_in_txn(s.ptr, a.s(s.txn), a.opt(did(o.Identity)), a.s(sdl)), "add_collection")
-	} else {
-		raw, err = result(C.add_schema(s.ptr, a.opt(did(o.Identity)), a.s(sdl)), "add_collection")
+// Pointer returns the underlying node or transaction handle.
+func (s *store) Pointer() uintptr {
+	if s == nil {
+		return 0
 	}
+	return s.handle
+}
+
+// -----------------------------------------------------------------------------
+// Access control
+// -----------------------------------------------------------------------------
+
+// ACPAddDACPolicy adds a document access-control policy, YAML or JSON.
+func (s *store) ACPAddDACPolicy(policy string, identity *Identity) (string, error) {
+	return capi.ACPDACPolicyAdd(s.handle, identityPointer(identity), policy)
+}
+
+// ACPAddDACActorRelationship gives actor relation on document docID of
+// collection.
+func (s *store) ACPAddDACActorRelationship(collection, docID, relation, actor string, identity *Identity) (string, error) {
+	return capi.ACPDACRelationshipAdd(s.handle, identityPointer(identity), collection, docID, relation, actor)
+}
+
+// ACPDeleteDACActorRelationship takes relation on document docID of
+// collection from actor.
+func (s *store) ACPDeleteDACActorRelationship(collection, docID, relation, actor string, identity *Identity) (string, error) {
+	return capi.ACPDACRelationshipDelete(s.handle, identityPointer(identity), collection, docID, relation, actor)
+}
+
+// ACPDisableNAC turns node access control off for now.
+func (s *store) ACPDisableNAC(identity *Identity) (string, error) {
+	return capi.ACPNACDisable(s.handle, identityPointer(identity))
+}
+
+// ACPReEnableNAC turns node access control back on.
+func (s *store) ACPReEnableNAC(identity *Identity) (string, error) {
+	return capi.ACPNACReEnable(s.handle, identityPointer(identity))
+}
+
+// ACPAddNACActorRelationship adds an actor relationship to the node
+// access-control policy.
+func (s *store) ACPAddNACActorRelationship(relation, actor string, identity *Identity) (string, error) {
+	return capi.ACPNACRelationshipAdd(s.handle, identityPointer(identity), relation, actor)
+}
+
+// ACPDeleteNACActorRelationship deletes an actor relationship from the node
+// access-control policy.
+func (s *store) ACPDeleteNACActorRelationship(relation, actor string, identity *Identity) (string, error) {
+	return capi.ACPNACRelationshipDelete(s.handle, identityPointer(identity), relation, actor)
+}
+
+// ACPGetNACStatus returns the node access-control status as JSON.
+func (s *store) ACPGetNACStatus(identity *Identity) (string, error) {
+	return capi.ACPNACStatus(s.handle, identityPointer(identity))
+}
+
+// -----------------------------------------------------------------------------
+// Backup, blocks and the store dump
+// -----------------------------------------------------------------------------
+
+// BasicExport exports the current data, or a subset of it, to a file.
+//
+// Collections names the collections to export; nil or empty exports every
+// collection. Format is the export format, or empty for JSON. Pretty indents
+// the output.
+func (s *store) BasicExport(filepath string, collections []string, format string, pretty bool) error {
+	_, err := capi.BackupExport(s.handle, filepath, strings.Join(collections, ","), format, pretty)
+	return err
+}
+
+// BasicImport imports a JSON dataset from a file.
+func (s *store) BasicImport(filepath string) error {
+	_, err := capi.BackupImport(s.handle, filepath)
+	return err
+}
+
+// VerifyBlockSignature verifies the signature of a block.
+func (s *store) VerifyBlockSignature(keyType, publicKey, cid string, identity *Identity) (string, error) {
+	return capi.BlockVerify(s.handle, keyType, publicKey, cid, identityPointer(identity))
+}
+
+// PrintDump logs the entire contents of the node's store. It is likely
+// unwise to call this on a large database.
+func (s *store) PrintDump() error {
+	_, err := capi.PrintDump(s.handle)
+	return err
+}
+
+// -----------------------------------------------------------------------------
+// Collections
+// -----------------------------------------------------------------------------
+
+// AddCollection adds collection definitions from Schema Definition Language
+// (SDL).
+func (s *store) AddCollection(sdl string, identity *Identity) (string, error) {
+	return capi.CollectionAdd(s.handle, sdl, false, identityPointer(identity))
+}
+
+// AddCollectionIfMissing adds collection definitions from SDL. It keeps a
+// collection that already exists with the same definition and answers with it
+// as if added, and fails on one that exists with a different definition.
+func (s *store) AddCollectionIfMissing(sdl string, identity *Identity) (string, error) {
+	return capi.CollectionAdd(s.handle, sdl, true, identityPointer(identity))
+}
+
+// DescribeCollection returns matching collection descriptions as JSON.
+func (s *store) DescribeCollection(options CollectionOptions, identity *Identity) (string, error) {
+	return capi.CollectionDescribe(s.handle, capiCollectionOptions(options), identityPointer(identity))
+}
+
+// PatchCollection applies a schema patch and an optional migration lens
+// configuration.
+func (s *store) PatchCollection(patch, lensConfig string, identity *Identity) (string, error) {
+	return capi.CollectionPatch(s.handle, patch, lensConfig, identityPointer(identity))
+}
+
+// SetActiveCollection makes the selected collection version active.
+func (s *store) SetActiveCollection(options CollectionOptions, identity *Identity) (string, error) {
+	return capi.CollectionSetActive(s.handle, capiCollectionOptions(options), identityPointer(identity))
+}
+
+// TruncateCollection deletes every document in the selected collection.
+//
+// Truncation is not transactional: through a transaction it applies at once
+// and stands if the transaction is discarded.
+func (s *store) TruncateCollection(options CollectionOptions, identity *Identity) (string, error) {
+	return capi.CollectionTruncate(s.handle, "", capiCollectionOptions(options), identityPointer(identity))
+}
+
+// TruncateCollectionFilter deletes the documents the selected collection's
+// filter matches. An empty filter removes every document.
+func (s *store) TruncateCollectionFilter(filter string, options CollectionOptions, identity *Identity) (string, error) {
+	return capi.CollectionTruncate(s.handle, filter, capiCollectionOptions(options), identityPointer(identity))
+}
+
+type collectionDescription struct {
+	Name         string
+	CollectionID string
+	VersionID    string
+}
+
+// GetCollectionByName returns a handle for the active collection with the
+// given name.
+func (s *store) GetCollectionByName(name string, identity *Identity) (*Collection, error) {
+	described, err := s.DescribeCollection(CollectionOptions{Name: name}, identity)
 	if err != nil {
 		return nil, err
 	}
-	return decode[[]client.CollectionVersion](raw, "add_collection")
-}
-
-// ExecRequest runs a GraphQL request. A subscription's results arrive on
-// the result's Subscription channel until ctx ends.
-func (s *store) ExecRequest(
-	ctx context.Context,
-	request string,
-	opts ...options.Enumerable[options.ExecRequestOptions],
-) *client.RequestResult {
-	o := newOptions(opts...)
-	operation := ""
-	if o.OperationName.HasValue() {
-		operation = o.OperationName.Value()
+	var collections []collectionDescription
+	if err := json.Unmarshal([]byte(described), &collections); err != nil {
+		return nil, newError(err.Error())
 	}
-	return s.execOperation(ctx, request, operation, did(o.Identity), o.Variables, immutable.None[bool]())
-}
-
-// exec runs request as identityDID with variables.
-func (s *store) exec(ctx context.Context, request string, identityDID string, variables map[string]any) *client.RequestResult {
-	return s.execOperation(ctx, request, "", identityDID, variables, immutable.None[bool]())
-}
-
-// execSigned is exec with a write's signing override: none keeps the node's
-// own setting.
-func (s *store) execSigned(
-	ctx context.Context,
-	request string,
-	identityDID string,
-	variables map[string]any,
-	signing immutable.Option[bool],
-) *client.RequestResult {
-	return s.execOperation(ctx, request, "", identityDID, variables, signing)
-}
-
-func (s *store) execOperation(
-	ctx context.Context,
-	request string,
-	operation string,
-	identityDID string,
-	variables map[string]any,
-	signing immutable.Option[bool],
-) *client.RequestResult {
-	var a cargs
-	defer a.free()
-	var vars *C.char
-	if len(variables) > 0 {
-		v, err := a.json(variables)
-		if err != nil {
-			return errResult(err)
-		}
-		vars = v
+	if len(collections) == 0 {
+		return nil, &Error{Message: "collection with name '" + name + "' not found"}
 	}
-	override := C.int(-1)
-	if signing.HasValue() {
-		override = 0
-		if signing.Value() {
-			override = 1
-		}
+	first := collections[0]
+	collectionName := first.Name
+	if collectionName == "" {
+		collectionName = name
 	}
-	r := C.exec_request_with_signing(
-		s.ptr, a.opt(s.txn), a.opt(identityDID), a.s(request), a.opt(operation), vars, nil, override,
+	return &Collection{
+		store:        s,
+		name:         collectionName,
+		collectionID: first.CollectionID,
+		versionID:    first.VersionID,
+	}, nil
+}
+
+// -----------------------------------------------------------------------------
+// Documents
+// -----------------------------------------------------------------------------
+
+// AddDocument adds a JSON document to the selected collection.
+//
+// isEncrypted encrypts the document; encryptedFields is a comma-separated
+// list of field names to encrypt.
+func (s *store) AddDocument(jsonDocument string, isEncrypted bool, encryptedFields string, options CollectionOptions, identity *Identity) (string, error) {
+	return capi.DocumentAdd(s.handle, jsonDocument, isEncrypted, encryptedFields, capiCollectionOptions(options), identityPointer(identity))
+}
+
+// DeleteDocument deletes the document matching an ID and optional filter.
+func (s *store) DeleteDocument(docID, filter string, options CollectionOptions, identity *Identity) (string, error) {
+	return capi.DocumentDelete(s.handle, docID, filter, capiCollectionOptions(options), identityPointer(identity))
+}
+
+// GetDocument returns a document by ID as JSON.
+func (s *store) GetDocument(docID string, showDeleted bool, options CollectionOptions, identity *Identity) (string, error) {
+	return capi.DocumentGet(s.handle, docID, showDeleted, capiCollectionOptions(options), identityPointer(identity))
+}
+
+// UpdateDocument updates the document matching an ID and optional filter.
+func (s *store) UpdateDocument(docID, filter, updater string, options CollectionOptions, identity *Identity) (string, error) {
+	return capi.DocumentUpdate(s.handle, docID, filter, updater, capiCollectionOptions(options), identityPointer(identity))
+}
+
+// SaveDocuments saves each document of a JSON array: added if new, updated if
+// it exists.
+func (s *store) SaveDocuments(jsonDocuments string, isEncrypted bool, encryptedFields string, options CollectionOptions, identity *Identity) (string, error) {
+	return capi.DocumentSaveMany(s.handle, jsonDocuments, isEncrypted, encryptedFields, capiCollectionOptions(options), identityPointer(identity))
+}
+
+// PurgeDocuments permanently removes documents and their history from this
+// node only; nothing is replicated. A document ID that names no document is
+// skipped.
+//
+// It answers with the native JSON result, {"Count": n}.
+func (s *store) PurgeDocuments(docIDs []string, options CollectionOptions, identity *Identity) (string, error) {
+	return capi.DocumentPurge(s.handle, docIDs, capiCollectionOptions(options), identityPointer(identity))
+}
+
+// -----------------------------------------------------------------------------
+// Indexes
+// -----------------------------------------------------------------------------
+
+// NewEncryptedIndex creates an encrypted index on a collection field.
+func (s *store) NewEncryptedIndex(collectionName, fieldName string, identity *Identity) (string, error) {
+	return capi.EncryptedIndexNew(s.handle, collectionName, fieldName, "", identityPointer(identity))
+}
+
+// NewEncryptedIndexWithType creates an encrypted index of the given type
+// (empty for the default, "equality").
+func (s *store) NewEncryptedIndexWithType(collectionName, fieldName, indexType string, identity *Identity) (string, error) {
+	return capi.EncryptedIndexNew(s.handle, collectionName, fieldName, indexType, identityPointer(identity))
+}
+
+// DeleteEncryptedIndex deletes an encrypted index from a collection field.
+func (s *store) DeleteEncryptedIndex(collectionName, fieldName string, identity *Identity) (string, error) {
+	return capi.EncryptedIndexDelete(s.handle, collectionName, fieldName, identityPointer(identity))
+}
+
+// ListEncryptedIndexes returns encrypted-index descriptions as JSON.
+func (s *store) ListEncryptedIndexes(collectionName string, identity *Identity) (string, error) {
+	return capi.EncryptedIndexList(s.handle, collectionName, identityPointer(identity))
+}
+
+// NewIndex creates an index on the selected collection.
+//
+// indexName may be empty to generate one. fields holds comma-separated field
+// names with optional ASC or DESC order. isUnique requires indexed values to
+// be unique.
+func (s *store) NewIndex(indexName, fields string, isUnique bool, options CollectionOptions, identity *Identity) (string, error) {
+	return capi.IndexNew(s.handle, indexName, fields, isUnique, "", capiCollectionOptions(options), identityPointer(identity))
+}
+
+// NewVectorIndex creates a vector index from its JSON description on the
+// selected collection. An empty vectorJSON creates an ordered index, as
+// NewIndex does.
+func (s *store) NewVectorIndex(indexName, fields string, isUnique bool, vectorJSON string, options CollectionOptions, identity *Identity) (string, error) {
+	return capi.IndexNew(s.handle, indexName, fields, isUnique, vectorJSON, capiCollectionOptions(options), identityPointer(identity))
+}
+
+// DeleteIndex deletes an index from the selected collection.
+func (s *store) DeleteIndex(indexName string, options CollectionOptions, identity *Identity) (string, error) {
+	return capi.IndexDelete(s.handle, indexName, capiCollectionOptions(options), identityPointer(identity))
+}
+
+// ListIndexes returns index descriptions for the selected collection as
+// JSON. With no collection chosen, every collection's indexes are listed.
+func (s *store) ListIndexes(options CollectionOptions, identity *Identity) (string, error) {
+	return capi.IndexList(s.handle, capiCollectionOptions(options), identityPointer(identity))
+}
+
+// -----------------------------------------------------------------------------
+// Identity, lenses and views
+// -----------------------------------------------------------------------------
+
+// GetNodeIdentity returns the public identity of the node as JSON.
+func (s *store) GetNodeIdentity() (string, error) {
+	return capi.NodeIdentity(s.handle)
+}
+
+// AddLens adds a lens from its configuration and answers with its CID.
+func (s *store) AddLens(config string, identity *Identity) (string, error) {
+	return capi.LensAdd(s.handle, config, identityPointer(identity))
+}
+
+// ListLenses returns registered lens descriptions as JSON.
+func (s *store) ListLenses(identity *Identity) (string, error) {
+	return capi.LensList(s.handle, identityPointer(identity))
+}
+
+// SetLens sets a migration lens between collection versions.
+func (s *store) SetLens(src, dst, config string, identity *Identity) (string, error) {
+	return capi.LensSet(s.handle, src, dst, config, identityPointer(identity))
+}
+
+// AddView creates a view from a query, an SDL definition and an optional
+// transform CID.
+func (s *store) AddView(query, sdl, transformCID string, identity *Identity) (string, error) {
+	return capi.ViewAdd(s.handle, query, sdl, transformCID, identityPointer(identity))
+}
+
+// RefreshView refreshes the selected view.
+func (s *store) RefreshView(options CollectionOptions, identity *Identity) (string, error) {
+	return capi.ViewRefresh(s.handle, capiCollectionOptions(options), identityPointer(identity))
+}
+
+// -----------------------------------------------------------------------------
+// Queries and batch signing
+// -----------------------------------------------------------------------------
+
+// ExecuteQuery executes a GraphQL request and returns its result as JSON.
+//
+// operationName selects the operation when the request has several; variables
+// is the variables object as JSON. Both may be empty.
+func (s *store) ExecuteQuery(query, operationName, variables string, identity *Identity) (string, error) {
+	status, value, errMsg := capi.QueryExecute(s.handle, query, identityPointer(identity), operationName, variables)
+	switch status {
+	case 0:
+		return value, nil
+	case 2:
+		return "", &Error{Message: "the request is a subscription: use Subscribe or SubscribeEvents"}
+	default:
+		return "", newError(errMsg)
+	}
+}
+
+// ExecuteQueryAsync executes a GraphQL request without blocking the calling
+// goroutine. Await the returned future for the response, or for DefraDB's
+// error.
+func (s *store) ExecuteQueryAsync(query, operationName, variables string, identity *Identity) *QueryFuture {
+	future := newQueryFuture()
+	capi.QueryExecuteAsync(
+		s.handle, query, identityPointer(identity), operationName, variables, future.complete,
 	)
-	if r.status == 2 {
-		id := C.GoString(r.value)
-		C.defra_free_string(r.value)
-		return &client.RequestResult{Subscription: subscribe(ctx, id)}
-	}
-	raw, err := result(r, "exec_request")
-	if err != nil {
-		return errResult(err)
-	}
-	return &client.RequestResult{GQL: gqlResult(raw)}
+	return future
 }
 
-// gqlResult is the GraphQL response JSON raw holds.
-func gqlResult(raw string) client.GQLResult {
-	var response struct {
-		Data   any `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
-		Extensions *client.GQLExtensions `json:"extensions"`
-	}
-	if err := json.Unmarshal([]byte(raw), &response); err != nil {
-		return client.GQLResult{Errors: []error{err}}
-	}
-	out := client.GQLResult{Data: response.Data, Extensions: response.Extensions}
-	for _, e := range response.Errors {
-		out.Errors = append(out.Errors, fmt.Errorf("%s", e.Message))
-	}
-	return out
+// BatchStart starts collecting the blocks the caller's writes create, so
+// that BatchSign signs them together.
+func (s *store) BatchStart(identity *Identity) (string, error) {
+	return capi.BatchStart(s.handle, identityPointer(identity))
 }
 
-func errResult(err error) *client.RequestResult {
-	return &client.RequestResult{GQL: client.GQLResult{Errors: []error{err}}}
-}
-
-// GetCollectionByName is the active collection named name.
-func (s *store) GetCollectionByName(
-	ctx context.Context,
-	name client.CollectionName,
-	opts ...options.Enumerable[options.GetCollectionByNameOptions],
-) (client.Collection, error) {
-	o := newOptions(opts...)
-	if s.txn != "" {
-		selector := options.GetCollections().SetCollectionName(string(name))
-		if o.Identity.HasValue() {
-			selector.SetIdentity(o.Identity.Value())
-		}
-		found, err := s.GetCollections(ctx, selector)
-		if err != nil {
-			return nil, err
-		}
-		if len(found) == 0 {
-			return nil, client.NewErrCollectionNotFoundForName(string(name))
-		}
-		return found[0], nil
-	}
-	var a cargs
-	defer a.free()
-	raw, err := result(C.get_collection_by_name(s.ptr, a.opt(did(o.Identity)), a.s(string(name))), "get_collection_by_name")
-	if err != nil {
-		return nil, err
-	}
-	version, err := decode[client.CollectionVersion](raw, "get_collection_by_name")
-	if err != nil {
-		return nil, err
-	}
-	return &Collection{st: *s, version: version}, nil
-}
-
-// GetCollections is the collections the options select: active ones unless
-// GetInactive, narrowed by name, collection ID, version ID and set ID.
-func (s *store) GetCollections(
-	ctx context.Context,
-	opts ...options.Enumerable[options.GetCollectionsOptions],
-) ([]client.Collection, error) {
-	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	var raw string
-	var err error
-	if s.txn != "" {
-		raw, err = result(C.get_collections_in_txn(s.ptr, a.s(s.txn), a.opt(did(o.Identity))), "get_collections")
-	} else {
-		raw, err = result(C.get_collections(s.ptr, a.opt(did(o.Identity))), "get_collections")
-	}
-	if err != nil {
-		return nil, err
-	}
-	versions, err := decode[[]client.CollectionVersion](raw, "get_collections")
-	if err != nil {
-		return nil, err
-	}
-	inactive := o.GetInactive.HasValue() && o.GetInactive.Value()
-	var out []client.Collection
-	for _, v := range versions {
-		switch {
-		case !inactive && !v.IsActive && !o.VersionID.HasValue(),
-			o.CollectionName.HasValue() && v.Name != o.CollectionName.Value(),
-			o.CollectionID.HasValue() && v.CollectionID != o.CollectionID.Value(),
-			o.VersionID.HasValue() && v.VersionID != o.VersionID.Value(),
-			o.CollectionSetID.HasValue() &&
-				(!v.CollectionSet.HasValue() || v.CollectionSet.Value().CollectionSetID != o.CollectionSetID.Value()):
-			continue
-		}
-		out = append(out, &Collection{st: *s, version: v})
-	}
-	return out, nil
-}
-
-// AddView adds a view: the collection sdl describes, filled by gqlQuery and
-// the lens the options' TransformCID names.
-func (s *store) AddView(
-	ctx context.Context,
-	gqlQuery string,
-	sdl string,
-	opts ...options.Enumerable[options.AddViewOptions],
-) ([]client.CollectionVersion, error) {
-	if s.txn != "" {
-		return nil, errNotSupported("AddView in a transaction")
-	}
-	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	var transform *C.char
-	if o.TransformCID.HasValue() {
-		transform = a.s(o.TransformCID.Value())
-	}
-	raw, err := result(C.add_view(s.ptr, a.opt(did(o.Identity)), a.s(gqlQuery), a.s(sdl), transform), "add_view")
-	if err != nil {
-		return nil, err
-	}
-	return decode[[]client.CollectionVersion](raw, "add_view")
-}
-
-// AddLens stores lens and returns its CID.
-func (s *store) AddLens(
-	ctx context.Context,
-	lens lensmodel.Lens,
-	opts ...options.Enumerable[options.AddLensOptions],
-) (string, error) {
-	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	lensJSON, err := a.json(lens)
-	if err != nil {
-		return "", err
-	}
-	var raw string
-	if s.txn != "" {
-		raw, err = result(C.lens_add_in_txn(s.ptr, a.s(s.txn), a.opt(did(o.Identity)), lensJSON), "add_lens")
-	} else {
-		raw, err = result(C.lens_add(s.ptr, a.opt(did(o.Identity)), lensJSON), "add_lens")
-	}
-	if err != nil {
-		return "", err
-	}
-	if id, err := decode[string](raw, "add_lens"); err == nil {
-		return id, nil
-	}
-	return raw, nil
-}
-
-// decode is raw unmarshalled as T.
-func decode[T any](raw string, op string) (T, error) {
-	var v T
-	if err := json.Unmarshal([]byte(raw), &v); err != nil {
-		return v, fmt.Errorf("defra: %s: %w", op, err)
-	}
-	return v, nil
+// BatchSign signs the blocks collected since BatchStart.
+func (s *store) BatchSign(identity *Identity) (string, error) {
+	return capi.BatchSign(s.handle, identityPointer(identity))
 }
