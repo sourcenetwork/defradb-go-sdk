@@ -1,0 +1,73 @@
+# Copyright 2026 Democratized Data Foundation
+#
+# Use of this software is governed by the Business Source License
+# included in the file licenses/BSL.txt.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0, included in the file
+# licenses/APL.txt.
+
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      CGO_ENABLED: "1"
+      DEFRA_ALLOW_NON_GO_VERIFIABLE_SIGNING: "1"
+    steps:
+      - name: Check out the SDK
+        uses: actions/checkout@v4
+
+      - name: Check out defradb.rs
+        uses: actions/checkout@v4
+        with:
+          repository: sourcenetwork/defradb.rs
+          # The checkout lives inside the SDK, so keep it under a name the Go
+          # tool ignores (`./...` skips directories starting with "_").
+          # Otherwise defradb.rs's own Go files become part of this module.
+          path: _defradb.rs
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cbindgen
+        run: cargo install cbindgen --locked
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler pkg-config
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install protobuf pkg-config
+
+      - name: Build and test
+        run: >
+          ./build.sh
+          --defra-dir ./_defradb.rs
+          --features native,wasmtime-runtime,p2p
+          --test
+
+      - name: Vet
+        run: go vet ./...

@@ -1,307 +1,474 @@
-package defra
+// Copyright 2026 Democratized Data Foundation
+//
+// Use of this software is governed by the Business Source License
+// included in the file licenses/BSL.txt.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0, included in the file
+// licenses/APL.txt.
 
-/*
-#include <stdlib.h>
-#include "defra.h"
-extern int defraSDKReplicationFilterShim(uintptr_t context, const char *collection_id,
-                                         const char *collection_name, const char *doc_id,
-                                         const char *fields_json);
-*/
-import "C"
+package defradb
 
 import (
-	"context"
-	"errors"
-	gohttp "net/http"
-	"runtime/cgo"
-	"unsafe"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
 
-	"github.com/sourcenetwork/defradb/acp/identity"
-	"github.com/sourcenetwork/defradb/client"
-	"github.com/sourcenetwork/defradb/client/options"
-	defrahttp "github.com/sourcenetwork/defradb/http"
-	"github.com/sourcenetwork/defradb/node"
+	"github.com/sourcenetwork/defradb-go-sdk/internal/capi"
 )
 
-// Node is a defradb.rs node in this process, shaped as Go DefraDB's
-// `node.Node`: build it with New, set ReplicationFilter and P2PResources,
-// then Start it. DB is set once it has started.
-type Node struct {
-	// DB is the database; nil until Start.
-	DB *DB
-	// APIURL is where Go DefraDB's HTTP API serves DB, once started, unless
-	// the API is disabled.
-	APIURL string
-	// ReplicationFilter refuses replicated documents before anything of them
-	// is stored. Set it between New and Start.
-	ReplicationFilter ReplicationFilter
-	// P2PResources bounds the libp2p host's resources. Set it between New and
-	// Start.
-	P2PResources P2PResources
-
-	opts    *options.NodeOptions
-	handles []cgo.Handle
-	server  *defrahttp.Server
-	handler *defrahttp.Handler
-	apiErr  chan error
-}
-
-// P2PResources are the libp2p resource manager's budgets; zero keeps the
-// default.
-type P2PResources struct {
-	// MemoryMiB is the memory budget in MiB.
-	MemoryMiB uint64
-	// FileDescriptors is the file descriptor budget.
-	FileDescriptors uint64
-	// MaxStreamsPerPeer is the streams one peer may hold open.
-	MaxStreamsPerPeer uint64
-}
-
-// New resolves opts over Go DefraDB's defaults; nothing opens until Start.
-// A P2P option the Rust node does not offer is an error naming it.
-func New(ctx context.Context, opts ...options.Enumerable[options.NodeOptions]) (*Node, error) {
-	resolved := node.DefaultNodeOptions()
-	applyOptions(&resolved, opts...)
-	if len(resolved.P2P.PrivateKey) > 0 {
-		return nil, errNotSupported("P2P option PrivateKey")
-	}
-	return &Node{opts: &resolved, apiErr: make(chan error, 1)}, nil
-}
-
-// APIError receives at most one error: the HTTP API's server stopping for
-// any reason but Close, as Go DefraDB's `node.Node.APIError` does. It is
-// never closed.
-func (n *Node) APIError() <-chan error {
-	return n.apiErr
-}
-
-// Options are the node's resolved options.
-func (n *Node) Options() *options.NodeOptions {
-	return n.opts
-}
-
-// Start opens the database, its P2P system when P2P is enabled and given a
-// listen address, and Go DefraDB's HTTP API over it unless the API is
-// disabled.
+// Node is an embedded DefraDB node.
 //
-// Of the options it honours the store path and in-memory store, DisableP2P,
-// DisableAPI, the HTTP options, the DB identity (which signs the blocks the
-// node writes when signing is on), MaxTxnRetries, ChunkSize, the store's
-// encryption key (32 bytes), the searchable encryption key, node
-// access control, the remote document ACP (its log ID, addresses and signer), and every
-// P2P option but EnableClearBackoffOnRetry and PrivateKey (New refuses a
-// PrivateKey). Options the Rust node has no equivalent for are ignored.
-func (n *Node) Start(ctx context.Context) error {
-	o := n.opts
-	if o.NodeACP.IsEnabled && !o.DB.Identity.HasValue() {
-		return client.ErrCanNotStartNACWithoutIdentity
-	}
-	initFFI()
-	var a cargs
-	defer a.free()
+// Most methods return the JSON DefraDB answers with and a non-nil [*Error]
+// when DefraDB reports a failure. Each method that takes an identity runs as
+// that identity; with nil it uses the node's default authorization context.
+//
+// Close the node with [Node.Close]. A node is safe for concurrent use.
+type Node struct {
+	store
 
-	var c C.struct_NodeInitOptions
-	if path := n.storePath(); path != "" {
-		c.db_path = a.s(path)
-	} else {
-		c.in_memory = 1
-	}
-	c.iroh_discovery = 1
-	if o.DB.MaxTxnRetries.HasValue() {
-		c.max_txn_retries = C.uint32_t(o.DB.MaxTxnRetries.Value())
-	}
-	if o.DB.ChunkSize.HasValue() {
-		c.chunk_size = C.uintptr_t(o.DB.ChunkSize.Value())
-	}
-	if key := o.Store.BadgerEncryptionKey; len(key) > 0 {
-		c.at_rest_encryption_key = (*C.uint8_t)(C.CBytes(key))
-		a.p = append(a.p, unsafe.Pointer(c.at_rest_encryption_key))
-		c.at_rest_encryption_key_len = C.uintptr_t(len(key))
-	}
-	if o.DB.Identity.HasValue() {
-		full, ok := o.DB.Identity.Value().(identity.FullIdentity)
-		if !ok {
-			return errors.New("defra: the node identity has no private key")
-		}
-		key := full.PrivateKey()
-		raw := key.Raw()
-		c.signing_key_type = a.s(string(key.Type()))
-		c.signing_private_key = (*C.uint8_t)(C.CBytes(raw))
-		a.p = append(a.p, unsafe.Pointer(c.signing_private_key))
-		c.signing_private_key_len = C.size_t(len(raw))
-		if o.DB.EnableSigning {
-			c.enable_signing = 1
-		}
-	}
-	if o.DocumentACP.DocumentACPType == options.NodeRemoteDocumentACPType {
-		c.vera_grpc_address = a.opt(o.DocumentACP.RemoteDACGRPCAddress)
-		c.vera_comet_rpc_address = a.opt(o.DocumentACP.RemoteDACCometRPCAddress)
-		c.vera_chain_id = a.opt(o.DocumentACP.RemoteDACLogID)
-		if o.DocumentACP.Signer.HasValue() {
-			raw := o.DocumentACP.Signer.Value().GetPrivateKey().Bytes()
-			c.vera_signer_key = (*C.uint8_t)(C.CBytes(raw))
-			a.p = append(a.p, unsafe.Pointer(c.vera_signer_key))
-			c.vera_signer_key_len = C.size_t(len(raw))
-		}
-	}
-	if n.ReplicationFilter != nil {
-		h := cgo.NewHandle(n.ReplicationFilter)
-		n.handles = append(n.handles, h)
-		c.replication_filter = (*[0]byte)(C.defraSDKReplicationFilterShim)
-		c.replication_filter_context = C.uintptr_t(h)
-	}
+	closeOnce     sync.Once
+	closeErr      error
+	filterHandle  uintptr
+	keyringHandle uintptr
 
-	var r C.struct_NewNodeResult
-	if !o.DisableP2P && len(o.P2P.ListenAddresses) > 0 {
-		if err := p2pOptions(&c, &a, o.P2P, n.P2PResources); err != nil {
-			n.freeHandles()
-			return err
-		}
-		r = C.new_node_with_p2p(c, nil)
-	} else {
-		r = C.new_node(c)
-	}
-	if r.status != 0 {
-		message := C.GoString(r.error)
-		C.defra_free_string(r.error)
-		n.freeHandles()
-		return ffiError("start", message)
-	}
-	var self identity.Identity
-	if o.DB.Identity.HasValue() {
-		self = o.DB.Identity.Value()
-	}
-	db, err := openDB(r.node_ptr, self)
+	subsMu sync.Mutex
+	subs   map[string]*subscription
+	stop   chan struct{}
+	done   chan struct{}
+}
+
+type subscription struct {
+	id       string
+	callback func(string)
+}
+
+// NewNode creates and starts an embedded DefraDB node.
+//
+// Pass nil for the defaults of [DefaultNodeInitOptions].
+func NewNode(options *NodeInitOptions) (*Node, error) {
+	selected := options.withDefaults()
+	handle, filterHandle, keyringHandle, err := capi.NodeNew(capiNodeOptions(selected))
 	if err != nil {
-		_, _ = result(C.node_close(r.node_ptr), "close")
-		n.freeHandles()
-		return err
+		return nil, err
 	}
-	n.DB = db
-	if err := n.configure(); err != nil {
-		_ = n.Close(ctx)
-		n.DB = nil
-		return err
+	node := &Node{
+		store:         store{handle: handle},
+		filterHandle:  filterHandle,
+		keyringHandle: keyringHandle,
+		subs:          map[string]*subscription{},
+		stop:          make(chan struct{}),
+		done:          make(chan struct{}),
 	}
-	if o.DisableAPI {
-		return nil
-	}
-	if err := n.startAPI(); err != nil {
-		// A failed Start leaves nothing open.
-		_ = n.Close(ctx)
-		n.DB = nil
-		return err
-	}
-	return nil
+	go node.dispatch()
+	return node, nil
 }
 
-// storePath is where the node's store lives on disk, empty when it lives in
-// memory.
-func (n *Node) storePath() string {
-	o := n.opts.Store
-	if o.Path == "" || o.BadgerInMemory || o.Store == options.NodeMemoryStore {
-		return ""
-	}
-	return o.Path
-}
-
-// configure applies the options the library sets on a running node: the
-// searchable encryption key, and node access control with the node's
-// identity as its owner the first time it is enabled.
-func (n *Node) configure() error {
-	o := n.opts
-	var a cargs
-	defer a.free()
-	if key := o.DB.SearchableEncryptionKey; len(key) > 0 {
-		ptr := (*C.uint8_t)(C.CBytes(key))
-		a.p = append(a.p, unsafe.Pointer(ptr))
-		if _, err := result(C.set_se_encryption_key(n.DB.ptr, ptr, C.uintptr_t(len(key))), "searchable_encryption_key"); err != nil {
-			return err
-		}
-	}
-	if !o.NodeACP.IsEnabled {
+// Close closes the node and releases its native resources. It is safe to call
+// more than once.
+//
+// It waits for the subscription dispatcher to stop, but not for callbacks
+// already running on their own goroutines. Every node an application creates
+// must be closed.
+func (n *Node) Close() error {
+	if n == nil || n.stop == nil {
 		return nil
 	}
-	status, err := n.DB.GetNACStatus(context.Background())
-	if err != nil || status.Status != "not configured" {
-		return err
-	}
-	_, err = result(C.enable_nac(n.DB.ptr, a.s(o.DB.Identity.Value().DID())), "enable_nac")
+	n.closeOnce.Do(func() {
+		close(n.stop)
+		<-n.done
+		_, n.closeErr = capi.NodeClose(n.handle)
+		// Released even when the close reported an error: a filter that is
+		// no longer registered refuses documents, which fails closed.
+		capi.ReleaseReplicationFilter(n.filterHandle)
+		n.filterHandle = 0
+		capi.ReleasePeerKeyring(n.keyringHandle)
+		n.keyringHandle = 0
+	})
+	return n.closeErr
+}
+
+// GetNodeOptions returns the node's configuration options as JSON, with
+// sensitive values redacted.
+func (n *Node) GetNodeOptions() (string, error) {
+	return capi.NodeOptionsJSON(n.handle)
+}
+
+// GetVersion returns DefraDB version information.
+func (n *Node) GetVersion(full, asJSON bool) (string, error) {
+	return capi.VersionGet(full, asJSON)
+}
+
+// ListActions returns the access-control actions available to an identity as
+// JSON.
+func (n *Node) ListActions(identity *Identity) (string, error) {
+	return capi.ActionList(n.handle, identityPointer(identity))
+}
+
+// ACPPurgeNAC removes every node access-control relationship. DefraDB allows
+// it in development mode only, for an admin.
+func (n *Node) ACPPurgeNAC(identity *Identity) (string, error) {
+	return capi.ACPNACPurge(n.handle, identityPointer(identity))
+}
+
+// DeleteCollection deletes the selected collections. activeOnly deletes only
+// their active versions.
+func (n *Node) DeleteCollection(names []string, activeOnly bool, identity *Identity) error {
+	_, err := capi.CollectionDelete(n.handle, strings.Join(names, ","), activeOnly, identityPointer(identity))
 	return err
 }
 
-// startAPI serves Go DefraDB's HTTP handler over DB.
-func (n *Node) startAPI() error {
-	handler, err := defrahttp.NewHandler(n.DB, n.opts)
+// -----------------------------------------------------------------------------
+// Identities
+// -----------------------------------------------------------------------------
+
+// IdentityNew creates a new identity with the requested key type:
+// "secp256k1", "secp256r1" or "ed25519"; empty for the default.
+func (n *Node) IdentityNew(keyType string) (*Identity, error) {
+	handle, err := capi.IdentityNew(keyType)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	server, err := defrahttp.NewServer(handler, options.NodeHTTP().SetAll(n.opts.HTTP))
+	return newIdentity(handle), nil
+}
+
+// IdentityFromPrivateKey imports an identity from a hexadecimal private key.
+func (n *Node) IdentityFromPrivateKey(privateKeyHex string) (*Identity, error) {
+	handle, err := capi.IdentityFromPrivateKey(privateKeyHex)
 	if err != nil {
-		handler.Close()
-		return err
+		return nil, err
 	}
-	if err := server.SetListener(); err != nil {
-		handler.Close()
-		return err
+	return newIdentity(handle), nil
+}
+
+// IdentityFromBearerToken creates an identity for did that authenticates
+// with a bearer token.
+func (n *Node) IdentityFromBearerToken(did, bearerToken string) (*Identity, error) {
+	handle, err := capi.IdentityFromBearerToken(did, bearerToken)
+	if err != nil {
+		return nil, err
 	}
-	go func() {
-		if err := server.Serve(); err != nil && !errors.Is(err, gohttp.ErrServerClosed) {
+	return newIdentity(handle), nil
+}
+
+// IdentityRemote registers an identity whose private key stays outside
+// DefraDB: it signs through signer.
+//
+// While the DID has live identities, its signer is fixed; registering it
+// again with the same pointer-shaped signer gives another handle for it. A
+// RemoteSignerFunc value cannot be compared, so each call registers it
+// afresh: register a DID once per function value, or wrap the function in a
+// pointer type. A signer stays registered for the life of the process, since
+// nodes keep signing through it after its identity handles are freed.
+func (n *Node) IdentityRemote(did, keyType, publicKeyHex string, signer RemoteSigner) (*Identity, error) {
+	if signer == nil {
+		return nil, &Error{Message: "a remote identity needs a signer"}
+	}
+	handle, err := capi.IdentityRemote(did, keyType, publicKeyHex, capi.RegisterRemoteSigner(signer))
+	if err != nil {
+		return nil, err
+	}
+	return newIdentity(handle), nil
+}
+
+// IdentityDID returns an identity's DID (did:key:...), the name access-control
+// calls take for an actor.
+func (n *Node) IdentityDID(identity *Identity) (string, error) {
+	return capi.IdentityDID(identityPointer(identity))
+}
+
+// ExportIdentityPrivateKey exports an identity private key as a hexadecimal
+// string.
+func (n *Node) ExportIdentityPrivateKey(identity *Identity) (string, error) {
+	return capi.IdentityExportPrivateKey(identityPointer(identity))
+}
+
+// FreeIdentity releases a native identity handle. It is equivalent to
+// [Identity.Free].
+func (n *Node) FreeIdentity(identity *Identity) {
+	identity.Free()
+}
+
+// SetNodeIdentity sets the identity that signs the node's blocks; nil clears
+// it.
+func (n *Node) SetNodeIdentity(identity *Identity) (string, error) {
+	return capi.NodeSetIdentity(n.handle, identityPointer(identity))
+}
+
+// -----------------------------------------------------------------------------
+// Transactions
+// -----------------------------------------------------------------------------
+
+// TransactionCreate creates a database transaction.
+func (n *Node) TransactionCreate(isReadOnly bool) (*Transaction, error) {
+	handle, err := capi.TransactionCreate(n.handle, isReadOnly)
+	if err != nil {
+		return nil, err
+	}
+	return newTransaction(handle), nil
+}
+
+// -----------------------------------------------------------------------------
+// Peer-to-peer
+// -----------------------------------------------------------------------------
+
+// AddP2PCollection adds collections to the P2P collection set. collections is
+// a comma-separated list of collection names.
+func (n *Node) AddP2PCollection(collections string, identity *Identity) (string, error) {
+	return capi.P2PCollectionAdd(n.handle, collections, identityPointer(identity))
+}
+
+// DeleteP2PCollection removes collections from the P2P collection set.
+func (n *Node) DeleteP2PCollection(collections string, identity *Identity) (string, error) {
+	return capi.P2PCollectionDelete(n.handle, collections, identityPointer(identity))
+}
+
+// ListP2PCollections returns the P2P collection set as JSON.
+func (n *Node) ListP2PCollections(identity *Identity) (string, error) {
+	return capi.P2PCollectionList(n.handle, identityPointer(identity))
+}
+
+// AddP2PDocument adds documents to the P2P document set. docIDs is a
+// comma-separated list.
+func (n *Node) AddP2PDocument(docIDs string, identity *Identity) (string, error) {
+	return capi.P2PDocumentAdd(n.handle, docIDs, identityPointer(identity))
+}
+
+// DeleteP2PDocument removes documents from the P2P document set.
+func (n *Node) DeleteP2PDocument(docIDs string, identity *Identity) (string, error) {
+	return capi.P2PDocumentDelete(n.handle, docIDs, identityPointer(identity))
+}
+
+// ListP2PDocuments returns the P2P document set as JSON.
+func (n *Node) ListP2PDocuments(identity *Identity) (string, error) {
+	return capi.P2PDocumentList(n.handle, identityPointer(identity))
+}
+
+// ConnectP2PPeers connects to P2P peers. peerAddresses is a comma-separated
+// list of multiaddrs.
+func (n *Node) ConnectP2PPeers(peerAddresses string, identity *Identity) (string, error) {
+	return capi.P2PConnect(n.handle, peerAddresses, identityPointer(identity))
+}
+
+// DisconnectP2PPeers disconnects from P2P peers.
+func (n *Node) DisconnectP2PPeers(peerAddresses string, identity *Identity) (string, error) {
+	return capi.P2PDisconnect(n.handle, peerAddresses, identityPointer(identity))
+}
+
+// GetP2PInfo returns information about the P2P node as JSON.
+func (n *Node) GetP2PInfo(identity *Identity) (string, error) {
+	return capi.P2PInfo(n.handle, identityPointer(identity))
+}
+
+// ListP2PActivePeers returns active P2P peers as JSON.
+func (n *Node) ListP2PActivePeers(identity *Identity) (string, error) {
+	return capi.P2PPeerList(n.handle, identityPointer(identity))
+}
+
+// AddP2PReplicator adds a P2P replicator for collections and peer addresses,
+// both comma-separated.
+//
+// filtersJSON is a JSON object keyed by collection name, each value a
+// replication filter, so the replicator receives only the documents its
+// filters match; empty filters nothing.
+func (n *Node) AddP2PReplicator(collections, addresses, filtersJSON string, identity *Identity) (string, error) {
+	return capi.P2PReplicatorAdd(n.handle, collections, addresses, filtersJSON, identityPointer(identity))
+}
+
+// DeleteP2PReplicator deletes a P2P replicator. collections is a
+// comma-separated list to stop replicating, or empty for every one.
+func (n *Node) DeleteP2PReplicator(collections, id string, identity *Identity) (string, error) {
+	return capi.P2PReplicatorDelete(n.handle, collections, id, identityPointer(identity))
+}
+
+// ListP2PReplicators returns configured P2P replicators as JSON.
+func (n *Node) ListP2PReplicators(identity *Identity) (string, error) {
+	return capi.P2PReplicatorList(n.handle, identityPointer(identity))
+}
+
+// RetryP2PReplicators retries every replicator that failed to receive
+// updates.
+func (n *Node) RetryP2PReplicators(identity *Identity) (string, error) {
+	return capi.P2PReplicatorRetry(n.handle, identityPointer(identity))
+}
+
+// SyncP2PBranchableCollection synchronizes a branchable collection from
+// connected P2P peers. A zero timeout means no limit.
+func (n *Node) SyncP2PBranchableCollection(collectionID string, timeout time.Duration, identity *Identity) (string, error) {
+	return capi.P2PSyncBranchable(n.handle, collectionID, timeout, identityPointer(identity))
+}
+
+// SyncP2PCollectionVersions synchronizes collection versions from connected
+// P2P peers. versionIDs is comma-separated. A zero timeout means no limit.
+func (n *Node) SyncP2PCollectionVersions(versionIDs string, timeout time.Duration, identity *Identity) (string, error) {
+	return capi.P2PSyncVersions(n.handle, versionIDs, timeout, identityPointer(identity))
+}
+
+// SyncP2PDocuments synchronizes documents from connected P2P peers. docIDs is
+// comma-separated. A zero timeout means no limit.
+func (n *Node) SyncP2PDocuments(collection, docIDs string, timeout time.Duration, identity *Identity) (string, error) {
+	return capi.P2PDocumentSync(n.handle, collection, docIDs, timeout, identityPointer(identity))
+}
+
+// -----------------------------------------------------------------------------
+// Mobile helpers
+// -----------------------------------------------------------------------------
+
+// GetShareableAddress returns an address another device can connect to this
+// node at.
+func (n *Node) GetShareableAddress(identity *Identity) (string, error) {
+	return capi.MobileShareableAddress(n.handle, identityPointer(identity))
+}
+
+// GetSyncStatus returns how far this node's sync has got.
+func (n *Node) GetSyncStatus(identity *Identity) (string, error) {
+	return capi.MobileSyncStatus(n.handle, identityPointer(identity))
+}
+
+// NotifyNetworkChange tells the node its network changed, so it reconnects.
+func (n *Node) NotifyNetworkChange(identity *Identity) (string, error) {
+	return capi.MobileNotifyNetworkChange(n.handle, identityPointer(identity))
+}
+
+// GetPeerDetails returns what this node knows of a peer.
+func (n *Node) GetPeerDetails(peerID string, identity *Identity) (string, error) {
+	return capi.MobilePeerDetails(n.handle, peerID, identityPointer(identity))
+}
+
+// -----------------------------------------------------------------------------
+// Subscriptions and events
+// -----------------------------------------------------------------------------
+
+// Subscribe subscribes to a GraphQL query and dispatches each result to
+// callback on its own goroutine.
+//
+// It returns the subscription identifier, for [Node.Unsubscribe]. The query
+// must be a GraphQL subscription; use ExecuteQuery for mutations and ordinary
+// queries.
+func (n *Node) Subscribe(query string, callback func(string)) (string, error) {
+	if callback == nil {
+		return "", &Error{Message: "a subscription needs a callback"}
+	}
+	if !isSubscriptionQuery(query) {
+		return "", &Error{Message: "query is not a subscription: use ExecuteQuery for mutations and regular queries"}
+	}
+	status, value, errMsg := capi.QueryExecute(n.handle, query, 0, "", "")
+	if status != 2 {
+		if status == 1 {
+			return "", newError(errMsg)
+		}
+		return "", &Error{Message: fmt.Sprintf("expected a subscription response (status 2), got status %d", status)}
+	}
+	n.addSubscription(value, callback)
+	return value, nil
+}
+
+// SubscribeEvents subscribes to node events named in names, comma-separated
+// ("update,merge-complete"; "*" names them all), delivering each event as JSON
+// to callback on its own goroutine.
+//
+// It returns the subscription identifier, for [Node.Unsubscribe].
+func (n *Node) SubscribeEvents(names string, callback func(string), identity *Identity) (string, error) {
+	if callback == nil {
+		return "", &Error{Message: "an event subscription needs a callback"}
+	}
+	status, value, errMsg := capi.EventSubscribe(n.handle, names, identityPointer(identity))
+	if status != 0 && status != 2 {
+		return "", newError(errMsg)
+	}
+	n.addSubscription(value, callback)
+	return value, nil
+}
+
+// Unsubscribe cancels a query or event subscription. Unsubscribing an unknown
+// identifier does nothing.
+func (n *Node) Unsubscribe(id string) error {
+	n.subsMu.Lock()
+	_, ok := n.subs[id]
+	delete(n.subs, id)
+	n.subsMu.Unlock()
+	if !ok {
+		return nil
+	}
+	_, err := capi.SubscriptionClose(id)
+	return err
+}
+
+func (n *Node) addSubscription(id string, callback func(string)) {
+	n.subsMu.Lock()
+	n.subs[id] = &subscription{id: id, callback: callback}
+	n.subsMu.Unlock()
+}
+
+// dispatch polls every subscription and hands each result to its callback on
+// its own goroutine. The callbacks therefore run concurrently, and a slow
+// callback does not stop the poller.
+func (n *Node) dispatch() {
+	defer close(n.done)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-n.stop:
+			return
+		case <-ticker.C:
+		}
+		n.subsMu.Lock()
+		subs := make([]*subscription, 0, len(n.subs))
+		for _, sub := range n.subs {
+			subs = append(subs, sub)
+		}
+		n.subsMu.Unlock()
+		for _, sub := range subs {
+			for {
+				status, value, _ := capi.SubscriptionPoll(sub.id)
+				if status != 0 || value == "" {
+					break
+				}
+				go func(callback func(string), event string) {
+					// A panicking application callback must not take the
+					// process down from a goroutine the SDK started.
+					defer func() { _ = recover() }()
+					callback(event)
+				}(sub.callback, value)
+			}
 			select {
-			case n.apiErr <- err:
+			case <-n.stop:
+				return
 			default:
 			}
 		}
-	}()
-	n.handler, n.server, n.APIURL = handler, server, server.Address()
-	return nil
+	}
 }
 
-// Close stops the API and closes the database.
-func (n *Node) Close(ctx context.Context) error {
-	var err error
-	if n.server != nil {
-		err = n.server.Shutdown(ctx)
-	}
-	if n.handler != nil {
-		n.handler.Close()
-	}
-	if n.DB != nil {
-		n.DB.Close()
-	}
-	n.freeHandles()
-	return err
-}
-
-func (n *Node) freeHandles() {
-	for _, h := range n.handles {
-		h.Delete()
-	}
-	n.handles = nil
-}
-
-// p2pOptions puts Go DefraDB's P2P options into c: every listen address and
-// bootstrap peer, GossipSub and the relay as Go switches them (off unless
-// set), and the resource limits.
-func p2pOptions(c *C.struct_NodeInitOptions, a *cargs, o options.NodeP2POptions, res P2PResources) error {
-	listen, err := a.json(o.ListenAddresses)
-	if err != nil {
-		return err
-	}
-	c.p2p_listen_addrs_json = listen
-	if len(o.BootstrapPeers) > 0 {
-		if c.p2p_bootstrap_peers_json, err = a.json(o.BootstrapPeers); err != nil {
-			return err
+// isSubscriptionQuery reports whether query is a GraphQL subscription rather
+// than another kind of request. Leading comment and blank lines are skipped.
+func isSubscriptionQuery(query string) bool {
+	for _, line := range strings.Split(query, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
 		}
+		return strings.HasPrefix(strings.ToLower(line), "subscription")
 	}
-	if !o.EnablePubSub {
-		c.p2p_disable_pubsub = 1
-	}
-	if !o.EnableRelay {
-		c.p2p_disable_relay = 1
-	}
-	c.p2p_resource_memory_mib = C.uint64_t(res.MemoryMiB)
-	c.p2p_resource_file_descriptors = C.uint64_t(res.FileDescriptors)
-	c.p2p_max_streams_per_peer = C.size_t(res.MaxStreamsPerPeer)
-	return nil
+	return false
+}
+
+// -----------------------------------------------------------------------------
+// Profiling
+// -----------------------------------------------------------------------------
+
+// ProfilingStart starts recording a trace of DefraDB's work to outputPath.
+//
+// Only a library built with DefraDB's profiling feature records; any other
+// returns an error.
+func ProfilingStart(outputPath string) (string, error) {
+	return capi.ProfilingStart(outputPath)
+}
+
+// ProfilingStop stops the trace ProfilingStart started and writes it.
+func ProfilingStop() (string, error) {
+	return capi.ProfilingStop()
 }

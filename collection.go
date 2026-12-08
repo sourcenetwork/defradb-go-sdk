@@ -1,413 +1,137 @@
-package defra
+// Copyright 2026 Democratized Data Foundation
+//
+// Use of this software is governed by the Business Source License
+// included in the file licenses/BSL.txt.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0, included in the file
+// licenses/APL.txt.
 
-/*
-#include <stdlib.h>
-#include "defra.h"
-*/
-import "C"
+package defradb
 
-import (
-	"context"
-	"encoding/json"
-	"fmt"
-	"strings"
+import "github.com/sourcenetwork/defradb-go-sdk/internal/capi"
 
-	"github.com/sourcenetwork/defradb/client"
-	"github.com/sourcenetwork/defradb/client/options"
-)
-
-// Collection is one version of a collection, read and written through the
-// store it came from: Go's `client.Collection`. Methods the Rust SDK does
-// not offer return ErrNotSupported.
+// Collection is a collection of a node or a transaction, as
+// [Node.GetCollectionByName] or [Transaction.GetCollectionByName] returns it.
+//
+// Its document and index methods work on this collection, through the store
+// it came from: the node's, or the transaction's.
 type Collection struct {
-	st      store
-	version client.CollectionVersion
+	store        *store
+	name         string
+	collectionID string
+	versionID    string
 }
 
-var _ client.Collection = (*Collection)(nil)
-
-// Name is the collection's name.
-func (c *Collection) Name() string { return c.version.Name }
-
-// Version is the collection version this handle reads and writes.
-func (c *Collection) Version() client.CollectionVersion { return c.version }
-
-// VersionID is the collection version's ID.
-func (c *Collection) VersionID() string { return c.version.VersionID }
-
-// CollectionID is the ID every version of the collection shares.
-func (c *Collection) CollectionID() string { return c.version.CollectionID }
-
-// AddDocument adds doc, which must not exist yet, and sets its saved DocID.
-func (c *Collection) AddDocument(
-	ctx context.Context,
-	doc *client.Document,
-	opts ...options.Enumerable[options.AddDocumentOptions],
-) error {
-	return c.AddManyDocuments(ctx, []*client.Document{doc}, opts...)
+// Name returns the collection's name.
+func (c *Collection) Name() string {
+	return c.name
 }
 
-// AddManyDocuments adds docs in one request, none of which may exist yet.
-func (c *Collection) AddManyDocuments(
-	ctx context.Context,
-	docs []*client.Document,
-	opts ...options.Enumerable[options.AddDocumentOptions],
-) error {
-	o := newOptions(opts...)
-	inputs := make([]json.RawMessage, len(docs))
-	for i, doc := range docs {
-		raw, err := doc.ToJSONPatch()
-		if err != nil {
-			return err
-		}
-		inputs[i] = raw
-	}
-	args := "input: $input"
-	if o.EncryptDoc {
-		args += ", encrypt: true"
-	}
-	if len(o.EncryptedFields) > 0 {
-		fields, err := json.Marshal(o.EncryptedFields)
-		if err != nil {
-			return err
-		}
-		args += ", encryptFields: " + string(fields)
-	}
-	name := c.Name()
-	request := fmt.Sprintf(`mutation($input: [%sMutationInputArg!]) { add_%s(%s) { _docID } }`, name, name, args)
-	res := c.st.execSigned(ctx, request, did(o.Identity), map[string]any{"input": inputs}, o.EnableSigning)
-	if len(res.GQL.Errors) > 0 {
-		return res.GQL.Errors[0]
-	}
-	ids := docIDs(res.GQL.Data, "add_"+name)
-	if len(ids) != len(docs) {
-		return fmt.Errorf("defra: add_%s: %d documents added, %d returned", name, len(docs), len(ids))
-	}
-	for i, id := range ids {
-		docID, err := client.NewDocIDFromString(id)
-		if err != nil {
-			return err
-		}
-		client.ApplySavedDocumentID(docs[i], docID)
-		docs[i].Clean()
-	}
-	return nil
+// VersionID returns the collection version's ID.
+func (c *Collection) VersionID() string {
+	return c.versionID
 }
 
-// UpdateDocument writes doc's changed values over the document its DocID
-// names. A DocID that names no document is client.ErrDocumentNotFoundOrNotAuthorized,
-// as Go DefraDB returns: an update never adds a document.
-func (c *Collection) UpdateDocument(
-	ctx context.Context,
-	doc *client.Document,
-	opts ...options.Enumerable[options.UpdateDocumentOptions],
-) error {
-	o := newOptions(opts...)
-	input, err := doc.ToJSONPatch()
-	if err != nil {
-		return err
-	}
-	name := c.Name()
-	request := fmt.Sprintf(
-		`mutation($input: %sMutationInputArg) { update_%s(docID: %q, input: $input) { _docID } }`,
-		name, name, doc.ID().String(),
-	)
-	res := c.st.execSigned(ctx, request, did(o.Identity), map[string]any{"input": json.RawMessage(input)}, o.EnableSigning)
-	if len(res.GQL.Errors) > 0 {
-		return res.GQL.Errors[0]
-	}
-	if len(docIDs(res.GQL.Data, "update_"+name)) == 0 {
-		return client.ErrDocumentNotFoundOrNotAuthorized
-	}
-	doc.Clean()
-	return nil
+// CollectionID returns the collection's ID.
+func (c *Collection) CollectionID() string {
+	return c.collectionID
 }
 
-// SaveDocument adds doc, or updates it when it exists.
-func (c *Collection) SaveDocument(
-	ctx context.Context,
-	doc *client.Document,
-	opts ...options.Enumerable[options.SaveDocumentOptions],
-) error {
-	return c.SaveManyDocuments(ctx, []*client.Document{doc}, opts...)
+// Pointer returns the handle of the node or transaction the collection
+// belongs to.
+func (c *Collection) Pointer() uintptr {
+	if c == nil || c.store == nil {
+		return 0
+	}
+	return c.store.handle
 }
 
-// SaveManyDocuments saves docs in order in one transaction: every document
-// is stored or none is.
-func (c *Collection) SaveManyDocuments(
-	ctx context.Context,
-	docs []*client.Document,
-	opts ...options.Enumerable[options.SaveDocumentOptions],
-) error {
-	o := newOptions(opts...)
-	if o.EnableSigning.HasValue() {
-		return errNotSupported("SaveManyDocuments with EnableSigning")
-	}
-	return c.save(ctx, docs, did(o.Identity), o.EncryptDoc, o.EncryptedFields)
+// handle is the store handle, or 0 for a Collection not made by
+// GetCollectionByName. DefraDB answers 0 with an invalid-handle error.
+func (c *Collection) handle() uintptr {
+	return c.Pointer()
 }
 
-func (c *Collection) save(
-	ctx context.Context,
-	docs []*client.Document,
-	identityDID string,
-	encryptDoc bool,
-	encryptedFields []string,
-) error {
-	values := make([]map[string]any, 0, len(docs))
-	for _, doc := range docs {
-		value, err := doc.ToMap()
-		if err != nil {
-			return err
-		}
-		if doc.ID().IsValid() {
-			value["_docID"] = doc.ID().String()
-		} else {
-			delete(value, "_docID")
-		}
-		values = append(values, value)
+func (c *Collection) options() capi.CollectionOptions {
+	return capi.CollectionOptions{
+		Version:      c.versionID,
+		CollectionID: c.collectionID,
+		Name:         c.name,
 	}
-	var a cargs
-	defer a.free()
-	docsJSON, err := a.json(values)
-	if err != nil {
-		return err
-	}
-	var optionsJSON *C.char
-	if encryptDoc || len(encryptedFields) > 0 {
-		if optionsJSON, err = a.json(map[string]any{
-			"encryptDoc":      encryptDoc,
-			"encryptedFields": append([]string{}, encryptedFields...),
-		}); err != nil {
-			return err
-		}
-	}
-	raw, err := result(C.save_many_documents(
-		c.st.ptr, a.opt(c.st.txn), a.opt(identityDID), a.s(c.Name()), docsJSON, optionsJSON,
-	), "save_many_documents")
-	if err != nil {
-		return err
-	}
-	saved, err := decode[struct {
-		DocIDs []string `json:"docIDs"`
-	}](raw, "save_many_documents")
-	if err != nil {
-		return err
-	}
-	for i, id := range saved.DocIDs {
-		if i >= len(docs) {
-			break
-		}
-		docID, err := client.NewDocIDFromString(id)
-		if err != nil {
-			return err
-		}
-		client.ApplySavedDocumentID(docs[i], docID)
-		docs[i].Clean()
-	}
-	return nil
 }
 
-// GetDocument is the document docID names, with its scalar fields.
-func (c *Collection) GetDocument(
-	ctx context.Context,
-	docID client.DocID,
-	opts ...options.Enumerable[options.GetDocumentOptions],
-) (*client.Document, error) {
-	o := newOptions(opts...)
-	var fields []string
-	for _, field := range c.version.Fields {
-		if field.Kind.IsObject() || strings.HasPrefix(field.Name, "_") {
-			continue
-		}
-		fields = append(fields, field.Name)
-	}
-	args := fmt.Sprintf(`docID: %q`, docID.String())
-	if o.ShowDeleted {
-		args += ", showDeleted: true"
-	}
-	request := fmt.Sprintf(`query { %s(%s) { _docID %s } }`, c.Name(), args, strings.Join(fields, " "))
-	res := c.st.exec(ctx, request, did(o.Identity), nil)
-	if len(res.GQL.Errors) > 0 {
-		return nil, res.GQL.Errors[0]
-	}
-	data, _ := res.GQL.Data.(map[string]any)
-	rows, _ := data[c.Name()].([]any)
-	if len(rows) == 0 {
-		return nil, client.ErrDocumentNotFoundOrNotAuthorized
-	}
-	row, _ := rows[0].(map[string]any)
-	delete(row, "_docID")
-	raw, err := json.Marshal(row)
-	if err != nil {
-		return nil, err
-	}
-	doc, err := client.NewDocWithID(ctx, docID, c.version)
-	if err != nil {
-		return nil, err
-	}
-	if err := doc.SetWithJSON(ctx, raw); err != nil {
-		return nil, err
-	}
-	doc.Clean()
-	return doc, nil
+// AddDocument adds a JSON document to this collection.
+func (c *Collection) AddDocument(jsonDocument string, isEncrypted bool, encryptedFields string, identity *Identity) (string, error) {
+	return capi.DocumentAdd(c.handle(), jsonDocument, isEncrypted, encryptedFields, c.options(), identityPointer(identity))
 }
 
-// DeleteDocumentsWithFilter deletes the documents filter matches.
-func (c *Collection) DeleteDocumentsWithFilter(
-	ctx context.Context,
-	filter any,
-	opts ...options.Enumerable[options.DeleteDocumentsWithFilterOptions],
-) (*client.DeleteResult, error) {
-	o := newOptions(opts...)
-	if text, ok := filter.(string); ok {
-		if err := json.Unmarshal([]byte(text), &filter); err != nil {
-			return nil, fmt.Errorf("defra: delete filter: %w", err)
-		}
-	}
-	name := c.Name()
-	request := fmt.Sprintf(`mutation($filter: %sFilterArg) { delete_%s(filter: $filter) { _docID } }`, name, name)
-	res := c.st.execSigned(ctx, request, did(o.Identity), map[string]any{"filter": filter}, o.EnableSigning)
-	if len(res.GQL.Errors) > 0 {
-		return nil, res.GQL.Errors[0]
-	}
-	ids := docIDs(res.GQL.Data, "delete_"+name)
-	return &client.DeleteResult{Count: int64(len(ids)), DocIDs: ids}, nil
+// DeleteDocument deletes the document matching an ID and optional filter.
+func (c *Collection) DeleteDocument(docID, filter string, identity *Identity) (string, error) {
+	return capi.DocumentDelete(c.handle(), docID, filter, c.options(), identityPointer(identity))
 }
 
-// PurgeByDocIDs removes docIDs from the node in one transaction; nothing is
-// replicated. The Rust node always removes their history too, unless the
-// collection is branchable, so pruneHistory has no effect.
-func (c *Collection) PurgeByDocIDs(
-	ctx context.Context,
-	docIDs []client.DocID,
-	pruneHistory bool,
-	opts ...options.Enumerable[options.TruncateCollectionOptions],
-) error {
-	o := newOptions(opts...)
-	ids := make([]string, len(docIDs))
-	for i, id := range docIDs {
-		ids[i] = id.String()
-	}
-	var a cargs
-	defer a.free()
-	idsJSON, err := a.json(ids)
-	if err != nil {
-		return err
-	}
-	_, err = result(C.purge_documents(
-		c.st.ptr, a.opt(c.st.txn), a.opt(did(o.Identity)), a.s(c.Name()), idsJSON,
-	), "purge_documents")
-	return err
+// GetDocument returns a document by ID as JSON.
+func (c *Collection) GetDocument(docID string, showDeleted bool, identity *Identity) (string, error) {
+	return capi.DocumentGet(c.handle(), docID, showDeleted, c.options(), identityPointer(identity))
 }
 
-// Truncate removes every document of the collection from the node, or with
-// a Filter only the documents it matches.
-func (c *Collection) Truncate(ctx context.Context, opts ...options.Enumerable[options.TruncateCollectionOptions]) error {
-	if err := c.st.outsideTxn("Truncate"); err != nil {
-		return err
-	}
-	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	if o.Filter == nil {
-		_, err := result(C.truncate_collection(c.st.ptr, a.opt(did(o.Identity)), a.s(c.Name())), "truncate")
-		return err
-	}
-	filter := o.Filter
-	if text, ok := filter.(string); ok {
-		filter = json.RawMessage(text)
-	}
-	filterJSON, err := a.json(filter)
-	if err != nil {
-		return err
-	}
-	_, err = result(C.truncate_collection_with_filter(c.st.ptr, a.opt(did(o.Identity)), a.s(c.Name()), filterJSON), "truncate")
-	return err
+// UpdateDocument updates the document matching an ID and optional filter.
+func (c *Collection) UpdateDocument(docID, filter, updater string, identity *Identity) (string, error) {
+	return capi.DocumentUpdate(c.handle(), docID, filter, updater, c.options(), identityPointer(identity))
 }
 
-// DeleteDocument deletes the document docID names, replicating the
-// deletion. A DocID that names no document is false and
-// client.ErrDocumentNotFoundOrNotAuthorized.
-func (c *Collection) DeleteDocument(
-	ctx context.Context,
-	docID client.DocID,
-	opts ...options.Enumerable[options.DeleteDocumentOptions],
-) (bool, error) {
-	o := newOptions(opts...)
-	name := c.Name()
-	request := fmt.Sprintf(`mutation { delete_%s(docID: %q) { _docID } }`, name, docID.String())
-	res := c.st.execSigned(ctx, request, did(o.Identity), nil, o.EnableSigning)
-	if len(res.GQL.Errors) > 0 {
-		return false, res.GQL.Errors[0]
-	}
-	if len(docIDs(res.GQL.Data, "delete_"+name)) == 0 {
-		return false, client.ErrDocumentNotFoundOrNotAuthorized
-	}
-	return true, nil
+// SaveDocuments saves each document of a JSON array into this collection:
+// added if new, updated if it exists.
+func (c *Collection) SaveDocuments(jsonDocuments string, isEncrypted bool, encryptedFields string, identity *Identity) (string, error) {
+	return capi.DocumentSaveMany(c.handle(), jsonDocuments, isEncrypted, encryptedFields, c.options(), identityPointer(identity))
 }
 
-// ExistsDocument is whether the document docID names exists and is not
-// deleted.
-func (c *Collection) ExistsDocument(
-	ctx context.Context,
-	docID client.DocID,
-	opts ...options.Enumerable[options.ExistsDocumentOptions],
-) (bool, error) {
-	o := newOptions(opts...)
-	name := c.Name()
-	request := fmt.Sprintf(`query { %s(docID: %q) { _docID } }`, name, docID.String())
-	res := c.st.exec(ctx, request, did(o.Identity), nil)
-	if len(res.GQL.Errors) > 0 {
-		return false, res.GQL.Errors[0]
-	}
-	return len(docIDs(res.GQL.Data, name)) > 0, nil
+// PurgeDocuments permanently removes documents of this collection and their
+// history from this node only; nothing is replicated.
+func (c *Collection) PurgeDocuments(docIDs []string, identity *Identity) (string, error) {
+	return capi.DocumentPurge(c.handle(), docIDs, c.options(), identityPointer(identity))
 }
 
-// UpdateDocumentsWithFilter applies updater, a JSON merge patch, to every
-// document filter matches. A JSON Patch updater is not supported.
-func (c *Collection) UpdateDocumentsWithFilter(
-	ctx context.Context,
-	filter any,
-	updater string,
-	opts ...options.Enumerable[options.UpdateDocumentsWithFilterOptions],
-) (*client.UpdateResult, error) {
-	o := newOptions(opts...)
-	var input map[string]any
-	if err := json.Unmarshal([]byte(updater), &input); err != nil {
-		if strings.HasPrefix(strings.TrimSpace(updater), "[") {
-			return nil, errNotSupported("UpdateDocumentsWithFilter with a JSON Patch updater")
-		}
-		return nil, fmt.Errorf("defra: update filter: %w", err)
-	}
-	if text, ok := filter.(string); ok {
-		if err := json.Unmarshal([]byte(text), &filter); err != nil {
-			return nil, fmt.Errorf("defra: update filter: %w", err)
-		}
-	}
-	name := c.Name()
-	request := fmt.Sprintf(
-		`mutation($filter: %sFilterArg, $input: %sMutationInputArg) { update_%s(filter: $filter, input: $input) { _docID } }`,
-		name, name, name,
-	)
-	res := c.st.execSigned(ctx, request, did(o.Identity), map[string]any{"filter": filter, "input": input}, o.EnableSigning)
-	if len(res.GQL.Errors) > 0 {
-		return nil, res.GQL.Errors[0]
-	}
-	ids := docIDs(res.GQL.Data, "update_"+name)
-	return &client.UpdateResult{Count: int64(len(ids)), DocIDs: ids}, nil
+// NewEncryptedIndex creates an encrypted index on a collection field.
+func (c *Collection) NewEncryptedIndex(collectionName, fieldName string, identity *Identity) (string, error) {
+	return capi.EncryptedIndexNew(c.handle(), collectionName, fieldName, "", identityPointer(identity))
 }
 
-// docIDs is the `_docID` of each row data[key] holds.
-func docIDs(data any, key string) []string {
-	m, _ := data.(map[string]any)
-	rows, _ := m[key].([]any)
-	ids := make([]string, 0, len(rows))
-	for _, r := range rows {
-		if row, ok := r.(map[string]any); ok {
-			if id, ok := row["_docID"].(string); ok {
-				ids = append(ids, id)
-			}
-		}
-	}
-	return ids
+// NewEncryptedIndexWithType creates an encrypted index of the given type
+// (empty for the default, "equality").
+func (c *Collection) NewEncryptedIndexWithType(collectionName, fieldName, indexType string, identity *Identity) (string, error) {
+	return capi.EncryptedIndexNew(c.handle(), collectionName, fieldName, indexType, identityPointer(identity))
+}
+
+// DeleteEncryptedIndex deletes an encrypted index from a collection field.
+func (c *Collection) DeleteEncryptedIndex(collectionName, fieldName string, identity *Identity) (string, error) {
+	return capi.EncryptedIndexDelete(c.handle(), collectionName, fieldName, identityPointer(identity))
+}
+
+// ListEncryptedIndexes returns encrypted-index descriptions as JSON.
+func (c *Collection) ListEncryptedIndexes(collectionName string, identity *Identity) (string, error) {
+	return capi.EncryptedIndexList(c.handle(), collectionName, identityPointer(identity))
+}
+
+// NewIndex creates an index on this collection.
+func (c *Collection) NewIndex(indexName, fields string, isUnique bool, identity *Identity) (string, error) {
+	return capi.IndexNew(c.handle(), indexName, fields, isUnique, "", c.options(), identityPointer(identity))
+}
+
+// NewVectorIndex creates a vector index from its JSON description on this
+// collection. An empty vectorJSON creates an ordered index, as NewIndex does.
+func (c *Collection) NewVectorIndex(indexName, fields string, isUnique bool, vectorJSON string, identity *Identity) (string, error) {
+	return capi.IndexNew(c.handle(), indexName, fields, isUnique, vectorJSON, c.options(), identityPointer(identity))
+}
+
+// DeleteIndex deletes an index from this collection.
+func (c *Collection) DeleteIndex(indexName string, identity *Identity) (string, error) {
+	return capi.IndexDelete(c.handle(), indexName, c.options(), identityPointer(identity))
+}
+
+// ListIndexes returns this collection's index descriptions as JSON.
+func (c *Collection) ListIndexes(identity *Identity) (string, error) {
+	return capi.IndexList(c.handle(), c.options(), identityPointer(identity))
 }
