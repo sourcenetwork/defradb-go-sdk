@@ -8,7 +8,9 @@
 coverage.*
 /dist/
 
-# A nested defradb.rs checkout used by local CI.
+# Nested defradb.rs checkouts used by local CI. CI uses the "_" name so
+# `go build ./...` and `go vet ./...` do not descend into it.
+/_defradb.rs/
 /defradb.rs/
 
 # Editor and OS files.
