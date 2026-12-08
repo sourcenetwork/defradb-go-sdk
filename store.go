@@ -89,13 +89,15 @@ func (s *store) ACPGetNACStatus(identity *Identity) (string, error) {
 //
 // Collections names the collections to export; nil or empty exports every
 // collection. Format is the export format, or empty for JSON. Pretty indents
-// the output.
+// the output. The node must run in development mode (see
+// [NodeInitOptions.EnableDevelopment]).
 func (s *store) BasicExport(filepath string, collections []string, format string, pretty bool) error {
 	_, err := capi.BackupExport(s.handle, filepath, strings.Join(collections, ","), format, pretty)
 	return err
 }
 
-// BasicImport imports a JSON dataset from a file.
+// BasicImport imports a JSON dataset from a file. The node must run in
+// development mode (see [NodeInitOptions.EnableDevelopment]).
 func (s *store) BasicImport(filepath string) error {
 	_, err := capi.BackupImport(s.handle, filepath)
 	return err
@@ -107,7 +109,8 @@ func (s *store) VerifyBlockSignature(keyType, publicKey, cid string, identity *I
 }
 
 // PrintDump logs the entire contents of the node's store. It is likely
-// unwise to call this on a large database.
+// unwise to call this on a large database. The node must run in development
+// mode (see [NodeInitOptions.EnableDevelopment]).
 func (s *store) PrintDump() error {
 	_, err := capi.PrintDump(s.handle)
 	return err

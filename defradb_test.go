@@ -34,6 +34,11 @@ func newTestNode(t *testing.T) *defradb.Node {
 	t.Helper()
 	options := defradb.DefaultNodeInitOptions()
 	options.InMemory = true
+	return newTestNodeWithOptions(t, options)
+}
+
+func newTestNodeWithOptions(t *testing.T, options defradb.NodeInitOptions) *defradb.Node {
+	t.Helper()
 	node, err := defradb.NewNode(&options)
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)
@@ -109,14 +114,22 @@ func TestNodeSmoke(t *testing.T) {
 }
 
 func TestDocumentsAndQueries(t *testing.T) {
-	node := newTestNode(t)
+	options := defradb.DefaultNodeInitOptions()
+	options.InMemory = true
+	// Backup export and import, and the store dump, are available only in
+	// development mode.
+	options.EnableDevelopment = true
+	node := newTestNodeWithOptions(t, options)
 
 	version := value(t, "GetVersion", func() (string, error) { return node.GetVersion(false, false) })
 	if version == "" {
 		t.Fatal("GetVersion answered nothing")
 	}
 	run(t, "GetVersion full JSON", func() (string, error) { return node.GetVersion(true, true) })
-	run(t, "GetNodeOptions", node.GetNodeOptions)
+	nodeOptions := value(t, "GetNodeOptions", node.GetNodeOptions)
+	if !strings.Contains(nodeOptions, `"EnableDevelopment":true`) {
+		t.Fatalf("development mode is not enabled: %s", nodeOptions)
+	}
 	run(t, "GetNodeIdentity", node.GetNodeIdentity)
 	run(t, "AddCollection", func() (string, error) {
 		return node.AddCollection("type User { name: String age: Int }", nil)

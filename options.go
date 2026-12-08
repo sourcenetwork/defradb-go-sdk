@@ -85,6 +85,12 @@ type NodeInitOptions struct {
 	// identity.
 	EnableNodeACP bool
 
+	// EnableDevelopment runs the node in development mode, as
+	// `defradb start --development`. Backup export and import, the store dump
+	// and reading a lens module from a file path are available only in
+	// development mode. Off by default.
+	EnableDevelopment bool
+
 	// MaxTransactionRetries is the number of retries of a conflicting
 	// transaction. Zero keeps the default.
 	MaxTransactionRetries int
@@ -280,6 +286,7 @@ func capiNodeOptions(o NodeInitOptions) capi.NodeOptions {
 		InMemory:                  o.InMemory,
 		DisableP2P:                o.DisableP2P,
 		EnableNodeACP:             o.EnableNodeACP,
+		EnableDevelopment:         o.EnableDevelopment,
 		MaxTransactionRetries:     o.MaxTransactionRetries,
 		StoreType:                 o.StoreType,
 		StoreFileSize:             o.StoreFileSize,
