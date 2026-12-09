@@ -113,6 +113,51 @@ func TestNodeSmoke(t *testing.T) {
 	}
 }
 
+// TestNodeACPOwnerOwnsNodeAccessControl starts a node whose node access control
+// is owned by a DID it holds no key for. The owner is an identity minted on
+// another node, which is the point: an administrator's DID owns a node that
+// cannot sign for it.
+func TestNodeACPOwnerOwnsNodeAccessControl(t *testing.T) {
+	// The identity registry is process-wide, so the owner identity outlives the
+	// node it was minted on.
+	ownerNode := newTestNode(t)
+	owner, err := ownerNode.IdentityNew("secp256k1")
+	if err != nil {
+		t.Fatalf("IdentityNew owner: %v", err)
+	}
+	defer owner.Free()
+	stranger, err := ownerNode.IdentityNew("secp256k1")
+	if err != nil {
+		t.Fatalf("IdentityNew stranger: %v", err)
+	}
+	defer stranger.Free()
+
+	ownerDID := value(t, "IdentityDID", func() (string, error) {
+		return ownerNode.IdentityDID(owner)
+	})
+
+	options := defradb.DefaultNodeInitOptions()
+	options.InMemory = true
+	// The owner alone enables node access control; EnableNodeACP stays off.
+	options.NodeACPOwner = ownerDID
+	node := newTestNodeWithOptions(t, options)
+
+	status := value(t, "ACPGetNACStatus", func() (string, error) {
+		return node.ACPGetNACStatus(owner)
+	})
+	if !strings.Contains(status, `"status":"enabled"`) {
+		t.Fatalf("node access control is not enabled for the owner: %s", status)
+	}
+	if _, err := node.ACPGetNACStatus(stranger); err == nil {
+		t.Fatal("a stranger read node access control status")
+	}
+
+	nodeOptions := value(t, "GetNodeOptions", node.GetNodeOptions)
+	if !strings.Contains(nodeOptions, `"IsEnabled":true`) {
+		t.Fatalf("node access control is not reported enabled: %s", nodeOptions)
+	}
+}
+
 func TestDocumentsAndQueries(t *testing.T) {
 	options := defradb.DefaultNodeInitOptions()
 	options.InMemory = true
