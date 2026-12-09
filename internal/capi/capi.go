@@ -718,6 +718,7 @@ func NodeNew(selected NodeOptions) (uintptr, uintptr, uintptr, error) {
 	options.in_memory = cBool(selected.InMemory)
 	options.disable_p2p = cBool(selected.DisableP2P)
 	options.enable_node_acp = cBool(selected.EnableNodeACP)
+	options.node_acp_owner = p.str(selected.NodeACPOwner)
 	options.enable_development = cBool(selected.EnableDevelopment)
 	options.max_transaction_retries = C.int(selected.MaxTransactionRetries)
 	options.store_type = p.str(selected.StoreType)

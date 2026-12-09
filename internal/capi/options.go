@@ -53,6 +53,7 @@ type NodeOptions struct {
 	InMemory                  bool
 	DisableP2P                bool
 	EnableNodeACP             bool
+	NodeACPOwner              string
 	EnableDevelopment         bool
 	MaxTransactionRetries     int
 	StoreType                 string

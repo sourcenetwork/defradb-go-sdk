@@ -85,6 +85,13 @@ type NodeInitOptions struct {
 	// identity.
 	EnableNodeACP bool
 
+	// NodeACPOwner is the DID that owns node access control. Setting it enables
+	// node access control whatever EnableNodeACP says, and the node does not
+	// need the owner's key. The owner is set only the first time node access
+	// control is set up on a store: a later start naming another keeps the
+	// first owner and logs a warning. Empty leaves the owner to EnableNodeACP.
+	NodeACPOwner string
+
 	// EnableDevelopment runs the node in development mode, as
 	// `defradb start --development`. Backup export and import, the store dump
 	// and reading a lens module from a file path are available only in
@@ -286,6 +293,7 @@ func capiNodeOptions(o NodeInitOptions) capi.NodeOptions {
 		InMemory:                  o.InMemory,
 		DisableP2P:                o.DisableP2P,
 		EnableNodeACP:             o.EnableNodeACP,
+		NodeACPOwner:              o.NodeACPOwner,
 		EnableDevelopment:         o.EnableDevelopment,
 		MaxTransactionRetries:     o.MaxTransactionRetries,
 		StoreType:                 o.StoreType,
