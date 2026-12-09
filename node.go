@@ -127,20 +127,12 @@ func (n *Node) DeleteCollection(names []string, activeOnly bool, identity *Ident
 // IdentityNew creates a new identity with the requested key type:
 // "secp256k1", "secp256r1" or "ed25519"; empty for the default.
 func (n *Node) IdentityNew(keyType string) (*Identity, error) {
-	handle, err := capi.IdentityNew(keyType)
-	if err != nil {
-		return nil, err
-	}
-	return newIdentity(handle), nil
+	return NewIdentity(keyType)
 }
 
 // IdentityFromPrivateKey imports an identity from a hexadecimal private key.
 func (n *Node) IdentityFromPrivateKey(privateKeyHex string) (*Identity, error) {
-	handle, err := capi.IdentityFromPrivateKey(privateKeyHex)
-	if err != nil {
-		return nil, err
-	}
-	return newIdentity(handle), nil
+	return IdentityFromPrivateKey(privateKeyHex)
 }
 
 // IdentityFromBearerToken creates an identity for did that authenticates
@@ -176,13 +168,13 @@ func (n *Node) IdentityRemote(did, keyType, publicKeyHex string, signer RemoteSi
 // IdentityDID returns an identity's DID (did:key:...), the name access-control
 // calls take for an actor.
 func (n *Node) IdentityDID(identity *Identity) (string, error) {
-	return capi.IdentityDID(identityPointer(identity))
+	return identity.DID()
 }
 
 // ExportIdentityPrivateKey exports an identity private key as a hexadecimal
 // string.
 func (n *Node) ExportIdentityPrivateKey(identity *Identity) (string, error) {
-	return capi.IdentityExportPrivateKey(identityPointer(identity))
+	return identity.ExportPrivateKey()
 }
 
 // FreeIdentity releases a native identity handle. It is equivalent to

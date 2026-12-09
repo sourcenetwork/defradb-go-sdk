@@ -158,6 +158,69 @@ func TestNodeACPOwnerOwnsNodeAccessControl(t *testing.T) {
 	}
 }
 
+// TestIdentityBeforeNode covers the identity-first order a node started with a
+// persisted identity needs: the identity exists before the node does.
+func TestIdentityBeforeNode(t *testing.T) {
+	for _, keyType := range []string{"", "secp256k1", "secp256r1", "ed25519"} {
+		identity, err := defradb.NewIdentity(keyType)
+		if err != nil {
+			t.Fatalf("NewIdentity(%q): %v", keyType, err)
+		}
+		if identity.Pointer() == 0 {
+			t.Fatalf("NewIdentity(%q) returned no handle", keyType)
+		}
+		identity.Free()
+	}
+
+	// The C API imports secp256k1 keys from their hexadecimal form; that is the
+	// key type a node's own signing identity is restored from.
+	identity, err := defradb.NewIdentity("secp256k1")
+	if err != nil {
+		t.Fatalf("NewIdentity: %v", err)
+	}
+	wantDID := value(t, "DID", identity.DID)
+	privateKey := value(t, "ExportPrivateKey", identity.ExportPrivateKey)
+	identity.Free()
+
+	restored, err := defradb.IdentityFromPrivateKey(privateKey)
+	if err != nil {
+		t.Fatalf("IdentityFromPrivateKey: %v", err)
+	}
+	defer restored.Free()
+	if got := value(t, "DID", restored.DID); got != wantDID {
+		t.Fatalf("restored identity is %s, want %s", got, wantDID)
+	}
+}
+
+// TestNodeStartsWithAPersistedIdentity starts a node with an identity created
+// before it, which is how a node keeps one DID across restarts.
+func TestNodeStartsWithAPersistedIdentity(t *testing.T) {
+	identity, err := defradb.NewIdentity("secp256k1")
+	if err != nil {
+		t.Fatalf("NewIdentity: %v", err)
+	}
+	defer identity.Free()
+
+	options := defradb.DefaultNodeInitOptions()
+	options.InMemory = true
+	options.Identity = identity
+	node := newTestNodeWithOptions(t, options)
+
+	var nodeIdentity struct {
+		DID string
+	}
+	if err := json.Unmarshal([]byte(value(t, "GetNodeIdentity", node.GetNodeIdentity)), &nodeIdentity); err != nil {
+		t.Fatalf("GetNodeIdentity: %v", err)
+	}
+	if want := value(t, "DID", identity.DID); nodeIdentity.DID != want {
+		t.Fatalf("the node's identity is %s, want %s", nodeIdentity.DID, want)
+	}
+	nodeOptions := value(t, "GetNodeOptions", node.GetNodeOptions)
+	if !strings.Contains(nodeOptions, `"Identity":"<redacted>"`) {
+		t.Fatalf("the node does not report the identity it was given: %s", nodeOptions)
+	}
+}
+
 func TestDocumentsAndQueries(t *testing.T) {
 	options := defradb.DefaultNodeInitOptions()
 	options.InMemory = true

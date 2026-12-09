@@ -19,9 +19,10 @@ import (
 
 // Identity is a handle to a native DefraDB identity.
 //
-// Create one with [Node.IdentityNew], [Node.IdentityFromPrivateKey],
-// [Node.IdentityFromBearerToken] or [Node.IdentityRemote], and release it with
-// [Identity.Free]. An identity stays valid until it is freed.
+// Create one with [NewIdentity], [IdentityFromPrivateKey], [Node.IdentityNew],
+// [Node.IdentityFromPrivateKey], [Node.IdentityFromBearerToken] or
+// [Node.IdentityRemote], and release it with [Identity.Free]. An identity stays
+// valid until it is freed.
 type Identity struct {
 	handle uintptr
 	mu     sync.Mutex
@@ -30,6 +31,31 @@ type Identity struct {
 
 func newIdentity(handle uintptr) *Identity {
 	return &Identity{handle: handle}
+}
+
+// NewIdentity creates an identity with the requested key type: "secp256k1"
+// (the default, for an empty string), "secp256r1" or "ed25519".
+//
+// Identities are process-wide rather than node-scoped, which is why this is a
+// package function: a node can be started with an identity ([NodeInitOptions],
+// Identity field) only if the identity exists first. Use [IdentityFromPrivateKey]
+// to restore one that was persisted.
+func NewIdentity(keyType string) (*Identity, error) {
+	handle, err := capi.IdentityNew(keyType)
+	if err != nil {
+		return nil, err
+	}
+	return newIdentity(handle), nil
+}
+
+// IdentityFromPrivateKey imports an identity from a hexadecimal private key,
+// as [Node.ExportIdentityPrivateKey] writes it.
+func IdentityFromPrivateKey(privateKeyHex string) (*Identity, error) {
+	handle, err := capi.IdentityFromPrivateKey(privateKeyHex)
+	if err != nil {
+		return nil, err
+	}
+	return newIdentity(handle), nil
 }
 
 // Pointer returns the underlying native handle. It is zero after Free.
@@ -61,6 +87,18 @@ func (i *Identity) Free() {
 	i.handle = 0
 	i.mu.Unlock()
 	capi.IdentityFree(handle)
+}
+
+// DID returns the identity's DID (did:key:...), the name access-control calls
+// take for an actor.
+func (i *Identity) DID() (string, error) {
+	return capi.IdentityDID(i.Pointer())
+}
+
+// ExportPrivateKey exports the identity's private key as a hexadecimal string,
+// for [IdentityFromPrivateKey] to restore later.
+func (i *Identity) ExportPrivateKey() (string, error) {
+	return capi.IdentityExportPrivateKey(i.Pointer())
 }
 
 // String returns the handle in hexadecimal.
