@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/sourcenetwork/defradb/acp/identity"
-	"github.com/sourcenetwork/immutable"
 	"github.com/sourcenetwork/immutable/enumerable"
 )
 
@@ -42,12 +40,4 @@ func applyOptions[T any](o *T, opts ...enumerable.Enumerable[func(*T)]) {
 			}
 		}
 	}
-}
-
-// did is the DID an option's identity names, or empty for none.
-func did(id immutable.Option[identity.Identity]) string {
-	if !id.HasValue() || id.Value() == nil {
-		return ""
-	}
-	return id.Value().DID()
 }

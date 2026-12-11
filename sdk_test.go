@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sourcenetwork/defradb/acp/identity"
 	"github.com/sourcenetwork/defradb/client"
 	"github.com/sourcenetwork/defradb/client/options"
+	"github.com/sourcenetwork/defradb/crypto"
 )
 
 const users = "type User { name: String @index age: Int }"
@@ -87,6 +89,46 @@ func collectionOf(t *testing.T, s client.Store) client.Collection {
 		t.Fatal(err)
 	}
 	return collection
+}
+
+// Shinzo's generators write the same documents independently, so a document
+// must get the same docID on every node that does not sign with its own key.
+func TestDocIDDeterministicAcrossNodes(t *testing.T) {
+	signingOff := func(nb *options.NodeOptionsBuilder) {
+		id, err := identity.Generate(crypto.KeyTypeSecp256k1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nb.DB().SetNodeIdentity(id).SetEnableSigning(false)
+	}
+	graphQL := func(t *testing.T, n *Node) string {
+		return query(t, n.DB, `mutation { add_User(input: {name: "a", age: 3}) { _docID } }`)
+	}
+	collection := func(t *testing.T, n *Node) string {
+		doc := docs(t, collectionOf(t, n.DB), `{"name": "a", "age": 3}`)[0]
+		if err := collectionOf(t, n.DB).AddDocument(context.Background(), doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc.ID().String()
+	}
+	tests := []struct {
+		name string
+		set  func(*options.NodeOptionsBuilder)
+		add  func(*testing.T, *Node) string
+	}{
+		{"graphql without identity", nil, graphQL},
+		{"collection without identity", nil, collection},
+		{"graphql with identity, signing off", signingOff, graphQL},
+		{"collection with identity, signing off", signingOff, collection},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			first := tt.add(t, start(t, tt.set, nil))
+			if second := tt.add(t, start(t, tt.set, nil)); first != second {
+				t.Fatalf("docIDs differ across nodes: %s and %s", first, second)
+			}
+		})
+	}
 }
 
 func TestExecRequestAndSaveManyDocuments(t *testing.T) {
@@ -257,14 +299,12 @@ func (f *refuseName) AllowReplication(ctx context.Context, collectionName, docID
 func TestReplicationThroughTheFilter(t *testing.T) {
 	ctx := context.Background()
 	filter := &refuseName{name: "Mallory"}
-	listen := func(nb *options.NodeOptionsBuilder) { nb.P2P().SetListenAddresses("/ip4/127.0.0.1/tcp/0") }
+	listen := func(nb *options.NodeOptionsBuilder) {
+		nb.P2P().SetListenAddresses("/ip4/127.0.0.1/tcp/0").SetPrivateKey(newP2PKey(t))
+	}
 	source := start(t, listen, nil)
 	target := start(t, listen, func(n *Node) { n.ReplicationFilter = filter })
-	addresses, err := target.DB.PeerInfo(ctx)
-	if err != nil || len(addresses) == 0 {
-		t.Fatalf("peer info %v %v", addresses, err)
-	}
-	if err := source.DB.AddReplicator(ctx, addresses[:1], options.AddReplicator().SetCollectionNames([]string{"User"})); err != nil {
+	if err := source.DB.AddReplicator(ctx, mustPeerInfo(t, target)[:1], options.AddReplicator().SetCollectionNames([]string{"User"})); err != nil {
 		t.Fatal(err)
 	}
 	saved := docs(t, collectionOf(t, source.DB),
@@ -307,16 +347,22 @@ func TestDecodeFieldsAsGoDecodesCBOR(t *testing.T) {
 	}
 }
 
-func TestUnsupportedNodeOptionsAreErrors(t *testing.T) {
+func TestABadPeerKeyFailsStart(t *testing.T) {
 	ctx := context.Background()
 	nb := options.Node()
-	nb.P2P().SetPrivateKey([]byte{1})
-	if _, err := New(ctx, nb); !errors.Is(err, ErrNotSupported) || !strings.Contains(err.Error(), "PrivateKey") {
-		t.Fatalf("a peer key: %v", err)
+	nb.SetDisableAPI(true)
+	nb.P2P().SetListenAddresses("/ip4/127.0.0.1/tcp/0").SetPrivateKey([]byte{1})
+	n, err := New(ctx, nb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Start(ctx); err == nil {
+		_ = n.Close(ctx)
+		t.Fatal("a 1-byte peer key starts")
 	}
 }
 
-func TestEveryListenAddressAndTheResourceLimits(t *testing.T) {
+func TestTheFirstListenAddressAndIgnoredResourceLimits(t *testing.T) {
 	n := start(t, func(nb *options.NodeOptionsBuilder) {
 		nb.P2P().
 			SetListenAddresses("/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.2/tcp/0").
@@ -328,9 +374,8 @@ func TestEveryListenAddressAndTheResourceLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	joined := strings.Join(addresses, " ")
-	if !strings.Contains(joined, "/ip4/127.0.0.1/") || !strings.Contains(joined, "/ip4/127.0.0.2/") {
-		t.Fatalf("listening on %v", addresses)
+	if len(addresses) != 1 || !strings.HasPrefix(addresses[0], "127.0.0.1:") {
+		t.Fatalf("pinc listens on the first address only, as ip:port: %v", addresses)
 	}
 }
 
@@ -354,14 +399,12 @@ func (f *panicFilter) AllowReplication(context.Context, string, string, map[stri
 func TestAPanickingFilterKeepsTheDocument(t *testing.T) {
 	ctx := context.Background()
 	filter := &panicFilter{}
-	listen := func(nb *options.NodeOptionsBuilder) { nb.P2P().SetListenAddresses("/ip4/127.0.0.1/tcp/0") }
+	listen := func(nb *options.NodeOptionsBuilder) {
+		nb.P2P().SetListenAddresses("/ip4/127.0.0.1/tcp/0").SetPrivateKey(newP2PKey(t))
+	}
 	source := start(t, listen, nil)
 	target := start(t, listen, func(n *Node) { n.ReplicationFilter = filter })
-	addresses, err := target.DB.PeerInfo(ctx)
-	if err != nil || len(addresses) == 0 {
-		t.Fatalf("peer info %v %v", addresses, err)
-	}
-	if err := source.DB.AddReplicator(ctx, addresses[:1], options.AddReplicator().SetCollectionNames([]string{"User"})); err != nil {
+	if err := source.DB.AddReplicator(ctx, mustPeerInfo(t, target)[:1], options.AddReplicator().SetCollectionNames([]string{"User"})); err != nil {
 		t.Fatal(err)
 	}
 	if err := collectionOf(t, source.DB).(*Collection).SaveManyDocuments(ctx, docs(t, collectionOf(t, source.DB), `{"name": "Alice", "age": 40}`)); err != nil {

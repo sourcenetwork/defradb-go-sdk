@@ -2,7 +2,7 @@ package defra
 
 /*
 #include <stdlib.h>
-#include "defra.h"
+#include "defradb.h"
 extern int defraSDKReplicationFilterShim(uintptr_t context, const char *collection_id,
                                          const char *collection_name, const char *doc_id,
                                          const char *fields_json);
@@ -12,9 +12,12 @@ import "C"
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"net"
 	gohttp "net/http"
 	"runtime/cgo"
-	"unsafe"
+	"strings"
+	"sync"
 
 	"github.com/sourcenetwork/defradb/acp/identity"
 	"github.com/sourcenetwork/defradb/client"
@@ -24,8 +27,8 @@ import (
 )
 
 // Node is a defradb.rs node in this process, shaped as Go DefraDB's
-// `node.Node`: build it with New, set ReplicationFilter and P2PResources,
-// then Start it. DB is set once it has started.
+// `node.Node`: build it with New, set ReplicationFilter, PincHubs and
+// StoreFileSize, then Start it. DB is set once it has started.
 type Node struct {
 	// DB is the database; nil until Start.
 	DB *DB
@@ -35,15 +38,23 @@ type Node struct {
 	// ReplicationFilter refuses replicated documents before anything of them
 	// is stored. Set it between New and Start.
 	ReplicationFilter ReplicationFilter
-	// P2PResources bounds the libp2p host's resources. Set it between New and
-	// Start.
+	// P2PResources is ignored: the pinc node has no resource manager. It is
+	// logged once when set.
 	P2PResources P2PResources
+	// PincHubs are the pinc hubs (`<id>@<ip:port>`) the node joins. Set it
+	// between New and Start.
+	PincHubs []string
+	// StoreFileSize is the store's compaction output target in bytes, Go's
+	// Badger value log file size; 0 keeps the default. Set it between New
+	// and Start.
+	StoreFileSize int64
 
 	opts    *options.NodeOptions
 	handles []cgo.Handle
 	server  *defrahttp.Server
 	handler *defrahttp.Handler
 	apiErr  chan error
+	peerID  string
 }
 
 // P2PResources are the libp2p resource manager's budgets; zero keeps the
@@ -58,13 +69,9 @@ type P2PResources struct {
 }
 
 // New resolves opts over Go DefraDB's defaults; nothing opens until Start.
-// A P2P option the Rust node does not offer is an error naming it.
 func New(ctx context.Context, opts ...options.Enumerable[options.NodeOptions]) (*Node, error) {
 	resolved := node.DefaultNodeOptions()
 	applyOptions(&resolved, opts...)
-	if len(resolved.P2P.PrivateKey) > 0 {
-		return nil, errNotSupported("P2P option PrivateKey")
-	}
 	return &Node{opts: &resolved, apiErr: make(chan error, 1)}, nil
 }
 
@@ -80,69 +87,78 @@ func (n *Node) Options() *options.NodeOptions {
 	return n.opts
 }
 
-// Start opens the database, its P2P system when P2P is enabled and given a
-// listen address, and Go DefraDB's HTTP API over it unless the API is
+// Start opens the database, its pinc P2P endpoint when P2P is enabled and
+// given a listen address, and Go DefraDB's HTTP API over it unless the API is
 // disabled.
 //
 // Of the options it honours the store path and in-memory store, DisableP2P,
-// DisableAPI, the HTTP options, the DB identity (which signs the blocks the
-// node writes when signing is on), MaxTxnRetries, ChunkSize, the store's
-// encryption key (32 bytes), the searchable encryption key, node
-// access control, the remote document ACP (its log ID, addresses and signer), and every
-// P2P option but EnableClearBackoffOnRetry and PrivateKey (New refuses a
-// PrivateKey). Options the Rust node has no equivalent for are ignored.
+// DisableAPI, the HTTP options, the DB identity, EnableSigning,
+// MaxTxnRetries, ChunkSize, the store's encryption key (32 bytes), the
+// searchable encryption key, node access control, and the P2P listen
+// address (the first), bootstrap peers (pinc `<id>@<ip:port>` strings),
+// private key, GossipSub and relay switches. A remote document ACP is
+// refused. Options the Rust node has no equivalent for are ignored.
 func (n *Node) Start(ctx context.Context) error {
 	o := n.opts
 	if o.NodeACP.IsEnabled && !o.DB.Identity.HasValue() {
 		return client.ErrCanNotStartNACWithoutIdentity
 	}
-	initFFI()
+	if o.DocumentACP.DocumentACPType == options.NodeRemoteDocumentACPType {
+		return errNotSupported("remote document ACP")
+	}
+	peerID := ""
+	if key := o.P2P.PrivateKey; len(key) > 0 {
+		id, err := PeerID(key)
+		if err != nil {
+			return err
+		}
+		peerID = id
+	}
+	ids := &identities{}
 	var a cargs
 	defer a.free()
 
-	var c C.struct_NodeInitOptions
+	var c C.struct_DefraNodeInitOptions
 	if path := n.storePath(); path != "" {
 		c.db_path = a.s(path)
 	} else {
 		c.in_memory = 1
 	}
-	c.iroh_discovery = 1
 	if o.DB.MaxTxnRetries.HasValue() {
-		c.max_txn_retries = C.uint32_t(o.DB.MaxTxnRetries.Value())
+		c.max_transaction_retries = C.int(o.DB.MaxTxnRetries.Value())
 	}
 	if o.DB.ChunkSize.HasValue() {
-		c.chunk_size = C.uintptr_t(o.DB.ChunkSize.Value())
+		c.chunk_size = C.int(o.DB.ChunkSize.Value())
 	}
 	if key := o.Store.BadgerEncryptionKey; len(key) > 0 {
-		c.at_rest_encryption_key = (*C.uint8_t)(C.CBytes(key))
-		a.p = append(a.p, unsafe.Pointer(c.at_rest_encryption_key))
-		c.at_rest_encryption_key_len = C.uintptr_t(len(key))
+		c.store_encryption_key = a.bytes(key)
+		c.store_encryption_key_len = C.int(len(key))
+	}
+	if key := o.DB.SearchableEncryptionKey; len(key) > 0 {
+		c.searchable_encryption_key = a.bytes(key)
+		c.searchable_encryption_key_len = C.int(len(key))
+	}
+	c.store_file_size = C.int64_t(n.StoreFileSize)
+	// Go signs only with an identity. Without one the library would sign with
+	// a key it generates per node, and docIDs derive from the signed blocks.
+	if !o.DB.EnableSigning || !o.DB.Identity.HasValue() {
+		c.disable_signing = 1
 	}
 	if o.DB.Identity.HasValue() {
-		full, ok := o.DB.Identity.Value().(identity.FullIdentity)
-		if !ok {
-			return errors.New("defra: the node identity has no private key")
+		ptr, err := ids.identityPtr(o.DB.Identity.Value())
+		if err != nil {
+			ids.free()
+			return err
 		}
-		key := full.PrivateKey()
-		raw := key.Raw()
-		c.signing_key_type = a.s(string(key.Type()))
-		c.signing_private_key = (*C.uint8_t)(C.CBytes(raw))
-		a.p = append(a.p, unsafe.Pointer(c.signing_private_key))
-		c.signing_private_key_len = C.size_t(len(raw))
-		if o.DB.EnableSigning {
-			c.enable_signing = 1
-		}
+		c.identity_ptr = ptr
 	}
-	if o.DocumentACP.DocumentACPType == options.NodeRemoteDocumentACPType {
-		c.vera_grpc_address = a.opt(o.DocumentACP.RemoteDACGRPCAddress)
-		c.vera_comet_rpc_address = a.opt(o.DocumentACP.RemoteDACCometRPCAddress)
-		c.vera_chain_id = a.opt(o.DocumentACP.RemoteDACLogID)
-		if o.DocumentACP.Signer.HasValue() {
-			raw := o.DocumentACP.Signer.Value().GetPrivateKey().Bytes()
-			c.vera_signer_key = (*C.uint8_t)(C.CBytes(raw))
-			a.p = append(a.p, unsafe.Pointer(c.vera_signer_key))
-			c.vera_signer_key_len = C.size_t(len(raw))
-		}
+	if o.NodeACP.IsEnabled {
+		c.enable_node_acp = 1
+	}
+	if o.DisableP2P || len(o.P2P.ListenAddresses) == 0 {
+		c.disable_p2p = 1
+	} else {
+		n.p2pOptions(&c, &a)
 	}
 	if n.ReplicationFilter != nil {
 		h := cgo.NewHandle(n.ReplicationFilter)
@@ -151,38 +167,36 @@ func (n *Node) Start(ctx context.Context) error {
 		c.replication_filter_context = C.uintptr_t(h)
 	}
 
-	var r C.struct_NewNodeResult
-	if !o.DisableP2P && len(o.P2P.ListenAddresses) > 0 {
-		if err := p2pOptions(&c, &a, o.P2P, n.P2PResources); err != nil {
-			n.freeHandles()
-			return err
-		}
-		r = C.new_node_with_p2p(c, nil)
-	} else {
-		r = C.new_node(c)
-	}
+	r := C.defra_node_new(c)
 	if r.status != 0 {
 		message := C.GoString(r.error)
-		C.defra_free_string(r.error)
+		C.defra_new_node_result_free(&r)
+		ids.free()
 		n.freeHandles()
 		return ffiError("start", message)
 	}
+	C.defra_new_node_result_free(&r)
 	var self identity.Identity
 	if o.DB.Identity.HasValue() {
 		self = o.DB.Identity.Value()
 	}
-	db, err := openDB(r.node_ptr, self)
+	db, err := openDB(C.uintptr_t(r.node_ptr), self, ids)
 	if err != nil {
-		_, _ = result(C.node_close(r.node_ptr), "close")
+		_, _ = result(C.defra_node_close(r.node_ptr), "close")
+		ids.free()
 		n.freeHandles()
 		return err
 	}
 	n.DB = db
-	if err := n.configure(); err != nil {
-		_ = n.Close(ctx)
-		n.DB = nil
-		return err
+	if peerID == "" {
+		// Without a key the library generated one; its peer info carries the id.
+		if addrs, err := db.peerAddresses(); err == nil && len(addrs) > 0 {
+			if id, _, ok := strings.Cut(addrs[0], "@"); ok {
+				peerID = id
+			}
+		}
 	}
+	n.peerID = peerID
 	if o.DisableAPI {
 		return nil
 	}
@@ -203,31 +217,6 @@ func (n *Node) storePath() string {
 		return ""
 	}
 	return o.Path
-}
-
-// configure applies the options the library sets on a running node: the
-// searchable encryption key, and node access control with the node's
-// identity as its owner the first time it is enabled.
-func (n *Node) configure() error {
-	o := n.opts
-	var a cargs
-	defer a.free()
-	if key := o.DB.SearchableEncryptionKey; len(key) > 0 {
-		ptr := (*C.uint8_t)(C.CBytes(key))
-		a.p = append(a.p, unsafe.Pointer(ptr))
-		if _, err := result(C.set_se_encryption_key(n.DB.ptr, ptr, C.uintptr_t(len(key))), "searchable_encryption_key"); err != nil {
-			return err
-		}
-	}
-	if !o.NodeACP.IsEnabled {
-		return nil
-	}
-	status, err := n.DB.GetNACStatus(context.Background())
-	if err != nil || status.Status != "not configured" {
-		return err
-	}
-	_, err = result(C.enable_nac(n.DB.ptr, a.s(o.DB.Identity.Value().DID())), "enable_nac")
-	return err
 }
 
 // startAPI serves Go DefraDB's HTTP handler over DB.
@@ -280,28 +269,49 @@ func (n *Node) freeHandles() {
 	n.handles = nil
 }
 
-// p2pOptions puts Go DefraDB's P2P options into c: every listen address and
-// bootstrap peer, GossipSub and the relay as Go switches them (off unless
-// set), and the resource limits.
-func p2pOptions(c *C.struct_NodeInitOptions, a *cargs, o options.NodeP2POptions, res P2PResources) error {
-	listen, err := a.json(o.ListenAddresses)
-	if err != nil {
-		return err
-	}
-	c.p2p_listen_addrs_json = listen
+// p2pOptions puts the P2P options into c: the first listen address as
+// pinc's `ip:port`, the bootstrap peers and pinc hubs comma-joined, the
+// Ed25519 peer key and Go's GossipSub and relay switches.
+func (n *Node) p2pOptions(c *C.struct_DefraNodeInitOptions, a *cargs) {
+	o := n.opts.P2P
+	c.listening_addresses = a.s(listenAddress(o.ListenAddresses[0]))
 	if len(o.BootstrapPeers) > 0 {
-		if c.p2p_bootstrap_peers_json, err = a.json(o.BootstrapPeers); err != nil {
-			return err
-		}
+		c.peers = a.list(o.BootstrapPeers)
 	}
-	if !o.EnablePubSub {
-		c.p2p_disable_pubsub = 1
+	if len(n.PincHubs) > 0 {
+		c.pinc_hubs = a.list(n.PincHubs)
 	}
-	if !o.EnableRelay {
-		c.p2p_disable_relay = 1
+	if key := o.PrivateKey; len(key) > 0 {
+		c.p2p_private_key = a.bytes(key)
+		c.p2p_private_key_len = C.int(len(key))
 	}
-	c.p2p_resource_memory_mib = C.uint64_t(res.MemoryMiB)
-	c.p2p_resource_file_descriptors = C.uint64_t(res.FileDescriptors)
-	c.p2p_max_streams_per_peer = C.size_t(res.MaxStreamsPerPeer)
-	return nil
+	if o.EnablePubSub {
+		c.enable_pub_sub = 1
+	}
+	if o.EnableRelay {
+		c.enable_relay = 1
+	}
+	if n.P2PResources != (P2PResources{}) {
+		resourcesIgnored.Do(func() {
+			slog.Warn("defra: P2PResources is ignored: the pinc node has no resource manager")
+		})
+	}
+}
+
+// resourcesIgnored logs the P2PResources warning once per process.
+var resourcesIgnored sync.Once
+
+// listenAddress is a Go DefraDB multiaddr such as /ip4/<ip>/tcp/<port> as
+// pinc's `ip:port`; anything else passes through.
+func listenAddress(addr string) string {
+	parts := strings.Split(addr, "/")
+	if len(parts) < 5 || parts[0] != "" || (parts[3] != "tcp" && parts[3] != "udp") {
+		return addr
+	}
+	switch parts[1] {
+	case "ip4", "ip6", "dns", "dns4", "dns6":
+		return net.JoinHostPort(parts[2], parts[4])
+	default:
+		return addr
+	}
 }

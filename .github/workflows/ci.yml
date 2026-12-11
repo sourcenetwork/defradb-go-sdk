@@ -22,7 +22,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
-          tool: cbindgen
+          tool: cbindgen,just
       - run: defradb.rs/.github/scripts/install-linux-ci-deps.sh
       - uses: Swatinem/rust-cache@v2
         with:
@@ -35,12 +35,12 @@ jobs:
         working-directory: defradb.rs
         run: |
           cargo build -p ffi --profile super-dev
-          cbindgen --config crates/ffi/cbindgen.toml --crate ffi --output crates/ffi/defra.h
+          just build-ffi-header
       - name: Run the SDK's tests against it
         env:
           CGO_ENABLED: '1'
         run: |
           RS="$GITHUB_WORKSPACE/defradb.rs"
-          export CGO_CFLAGS="-I$RS/crates/ffi"
+          export CGO_CFLAGS="-I$RS/crates/entry-points/ffi"
           export CGO_LDFLAGS="-L$RS/target/super-dev -Wl,-rpath,$RS/target/super-dev"
           go test -race -count=1 ./...

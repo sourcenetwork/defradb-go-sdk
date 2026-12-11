@@ -2,12 +2,13 @@ package defra
 
 /*
 #include <stdlib.h>
-#include "defra.h"
+#include "defradb.h"
 */
 import "C"
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/sourcenetwork/defradb/client"
@@ -23,27 +24,26 @@ func subscribe(ctx context.Context, id string) <-chan client.GQLResult {
 		var a cargs
 		defer a.free()
 		cid := a.s(id)
-		defer func() { _ = C.close_graphql_subscription(cid) }()
+		defer func() {
+			r := C.defra_subscription_close(cid)
+			C.defra_result_free(&r)
+		}()
 		for {
-			p := C.poll_graphql_subscription(cid)
-			switch p.status {
+			p := C.defra_subscription_poll(cid)
+			status, value, message := p.status, C.GoString(p.value), C.GoString(p.error)
+			C.defra_result_free(&p)
+			switch status {
 			case 0:
-				raw := C.GoString(p.value)
-				C.defra_free_string(p.value)
 				select {
-				case out <- gqlResult(raw):
+				case out <- gqlResult(value):
 				case <-ctx.Done():
 					return
 				}
 				continue
 			case 2:
-			case 3:
-				return
 			default:
-				message := ""
-				if p.error != nil {
-					message = C.GoString(p.error)
-					C.defra_free_string(p.error)
+				if subscriptionEnded(message) {
+					return
 				}
 				select {
 				case out <- client.GQLResult{Errors: []error{ffiError("subscription", message)}}:
@@ -59,4 +59,11 @@ func subscribe(ctx context.Context, id string) <-chan client.GQLResult {
 		}
 	}()
 	return out
+}
+
+// subscriptionEnded is whether a poll's error says the subscription ended,
+// which is no error to report.
+func subscriptionEnded(message string) bool {
+	return strings.Contains(message, "could not retrieve subscription") ||
+		strings.Contains(message, "invalid subscription ID")
 }

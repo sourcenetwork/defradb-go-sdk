@@ -1,7 +1,7 @@
 # defradb-go-sdk
 
 A Go SDK for [defradb.rs](https://github.com/sourcenetwork/defradb.rs). It opens a
-Rust DefraDB node in your Go process through defradb.rs's C ABI (`crates/ffi`) and
+Rust DefraDB node in your Go process through defradb.rs's C ABI (`crates/entry-points/ffi`) and
 offers the methods of Go DefraDB's `client` package at Go Shinzo's
 `shinzo-develop`, with the same names and argument types, so a Shinzo program
 switches to it mostly by changing its import.
@@ -21,13 +21,13 @@ git clone https://github.com/sourcenetwork/defradb.rs
 cd defradb.rs
 git checkout "$(cat ../defradb-go-sdk/DEFRADB_RS_COMMIT)"
 cargo build -p ffi --profile super-dev
-cbindgen --config crates/ffi/cbindgen.toml --crate ffi --output crates/ffi/defra.h
+just build-ffi-header
 ```
 
 Then point cgo at that checkout (`DEFRADB_RS` is its path):
 
 ```bash
-export CGO_CFLAGS="-I$DEFRADB_RS/crates/ffi"
+export CGO_CFLAGS="-I$DEFRADB_RS/crates/entry-points/ffi"
 export CGO_LDFLAGS="-L$DEFRADB_RS/target/super-dev -Wl,-rpath,$DEFRADB_RS/target/super-dev"
 go test ./...
 ```
@@ -45,7 +45,6 @@ code that uses its new or changed functions, and let CI build and test the pair.
 ## What is not supported
 
 The Go DefraDB client methods the SDK does not offer yet are in `unsupported.go`;
-each returns an error that names it and wraps `ErrNotSupported`. A P2P peer key
-makes `New` return such an error. Methods whose library call has no
+each returns an error that names it and wraps `ErrNotSupported`. Methods whose library call has no
 transaction argument run outside a transaction and return such an error
 when called on one.

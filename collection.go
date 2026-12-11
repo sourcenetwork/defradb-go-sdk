@@ -2,7 +2,7 @@ package defra
 
 /*
 #include <stdlib.h>
-#include "defra.h"
+#include "defradb.h"
 */
 import "C"
 
@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/sourcenetwork/defradb/acp/identity"
 	"github.com/sourcenetwork/defradb/client"
 	"github.com/sourcenetwork/defradb/client/options"
+	"github.com/sourcenetwork/immutable"
 )
 
 // Collection is one version of a collection, read and written through the
@@ -54,6 +56,10 @@ func (c *Collection) AddManyDocuments(
 	opts ...options.Enumerable[options.AddDocumentOptions],
 ) error {
 	o := newOptions(opts...)
+	id, err := c.st.identity(o.Identity)
+	if err != nil {
+		return err
+	}
 	inputs := make([]json.RawMessage, len(docs))
 	for i, doc := range docs {
 		raw, err := doc.ToJSONPatch()
@@ -62,29 +68,30 @@ func (c *Collection) AddManyDocuments(
 		}
 		inputs[i] = raw
 	}
-	args := "input: $input"
+	var a cargs
+	defer a.free()
+	docsJSON, err := a.json(inputs)
+	if err != nil {
+		return err
+	}
+	add := C.DefraDocumentAddOptions{
+		identity:         id,
+		collection_name:  a.s(c.Name()),
+		encrypted_fields: a.opt(strings.Join(o.EncryptedFields, ",")),
+		signing:          signing(o.EnableSigning),
+	}
 	if o.EncryptDoc {
-		args += ", encrypt: true"
+		add.encrypt = 1
 	}
-	if len(o.EncryptedFields) > 0 {
-		fields, err := json.Marshal(o.EncryptedFields)
-		if err != nil {
-			return err
-		}
-		args += ", encryptFields: " + string(fields)
+	ids, err := call[[]string](C.defra_document_add(c.st.target(), docsJSON, add), "add_"+c.Name())
+	if err != nil {
+		return err
 	}
-	name := c.Name()
-	request := fmt.Sprintf(`mutation($input: [%sMutationInputArg!]) { add_%s(%s) { _docID } }`, name, name, args)
-	res := c.st.execSigned(ctx, request, did(o.Identity), map[string]any{"input": inputs}, o.EnableSigning)
-	if len(res.GQL.Errors) > 0 {
-		return res.GQL.Errors[0]
-	}
-	ids := docIDs(res.GQL.Data, "add_"+name)
 	if len(ids) != len(docs) {
-		return fmt.Errorf("defra: add_%s: %d documents added, %d returned", name, len(docs), len(ids))
+		return fmt.Errorf("defra: add_%s: %d documents added, %d returned", c.Name(), len(docs), len(ids))
 	}
-	for i, id := range ids {
-		docID, err := client.NewDocIDFromString(id)
+	for i, raw := range ids {
+		docID, err := client.NewDocIDFromString(raw)
 		if err != nil {
 			return err
 		}
@@ -92,6 +99,19 @@ func (c *Collection) AddManyDocuments(
 		docs[i].Clean()
 	}
 	return nil
+}
+
+// signing is the library's block signing choice for an option: 0 keeps the
+// node's own, 1 signs, -1 does not.
+func signing(enable immutable.Option[bool]) C.int {
+	switch {
+	case !enable.HasValue():
+		return 0
+	case enable.Value():
+		return 1
+	default:
+		return -1
+	}
 }
 
 // UpdateDocument writes doc's changed values over the document its DocID
@@ -107,12 +127,19 @@ func (c *Collection) UpdateDocument(
 	if err != nil {
 		return err
 	}
+	if o.EnableSigning.HasValue() {
+		if err := c.updateSigned(doc.ID().String(), string(input), o.Identity, o.EnableSigning); err != nil {
+			return err
+		}
+		doc.Clean()
+		return nil
+	}
 	name := c.Name()
 	request := fmt.Sprintf(
 		`mutation($input: %sMutationInputArg) { update_%s(docID: %q, input: $input) { _docID } }`,
 		name, name, doc.ID().String(),
 	)
-	res := c.st.execSigned(ctx, request, did(o.Identity), map[string]any{"input": json.RawMessage(input)}, o.EnableSigning)
+	res := c.st.exec(ctx, request, o.Identity, map[string]any{"input": json.RawMessage(input)})
 	if len(res.GQL.Errors) > 0 {
 		return res.GQL.Errors[0]
 	}
@@ -143,16 +170,10 @@ func (c *Collection) SaveManyDocuments(
 	if o.EnableSigning.HasValue() {
 		return errNotSupported("SaveManyDocuments with EnableSigning")
 	}
-	return c.save(ctx, docs, did(o.Identity), o.EncryptDoc, o.EncryptedFields)
-}
-
-func (c *Collection) save(
-	ctx context.Context,
-	docs []*client.Document,
-	identityDID string,
-	encryptDoc bool,
-	encryptedFields []string,
-) error {
+	id, err := c.st.identity(o.Identity)
+	if err != nil {
+		return err
+	}
 	values := make([]map[string]any, 0, len(docs))
 	for _, doc := range docs {
 		value, err := doc.ToMap()
@@ -172,28 +193,19 @@ func (c *Collection) save(
 	if err != nil {
 		return err
 	}
-	var optionsJSON *C.char
-	if encryptDoc || len(encryptedFields) > 0 {
-		if optionsJSON, err = a.json(map[string]any{
-			"encryptDoc":      encryptDoc,
-			"encryptedFields": append([]string{}, encryptedFields...),
-		}); err != nil {
-			return err
-		}
+	save := C.DefraDocumentAddOptions{
+		identity:         id,
+		collection_name:  a.s(c.Name()),
+		encrypted_fields: a.opt(strings.Join(o.EncryptedFields, ",")),
 	}
-	raw, err := result(C.save_many_documents(
-		c.st.ptr, a.opt(c.st.txn), a.opt(identityDID), a.s(c.Name()), docsJSON, optionsJSON,
-	), "save_many_documents")
+	if o.EncryptDoc {
+		save.encrypt = 1
+	}
+	saved, err := call[[]string](C.defra_document_save_many(c.st.target(), docsJSON, save), "save_many_documents")
 	if err != nil {
 		return err
 	}
-	saved, err := decode[struct {
-		DocIDs []string `json:"docIDs"`
-	}](raw, "save_many_documents")
-	if err != nil {
-		return err
-	}
-	for i, id := range saved.DocIDs {
+	for i, id := range saved {
 		if i >= len(docs) {
 			break
 		}
@@ -226,16 +238,16 @@ func (c *Collection) GetDocument(
 		args += ", showDeleted: true"
 	}
 	request := fmt.Sprintf(`query { %s(%s) { _docID %s } }`, c.Name(), args, strings.Join(fields, " "))
-	res := c.st.exec(ctx, request, did(o.Identity), nil)
+	res := c.st.exec(ctx, request, o.Identity, nil)
 	if len(res.GQL.Errors) > 0 {
 		return nil, res.GQL.Errors[0]
 	}
 	data, _ := res.GQL.Data.(map[string]any)
-	rows, _ := data[c.Name()].([]any)
+	rows, _ := data[c.Name()].([]map[string]any)
 	if len(rows) == 0 {
 		return nil, client.ErrDocumentNotFoundOrNotAuthorized
 	}
-	row, _ := rows[0].(map[string]any)
+	row := rows[0]
 	delete(row, "_docID")
 	raw, err := json.Marshal(row)
 	if err != nil {
@@ -264,9 +276,12 @@ func (c *Collection) DeleteDocumentsWithFilter(
 			return nil, fmt.Errorf("defra: delete filter: %w", err)
 		}
 	}
+	if o.EnableSigning.HasValue() {
+		return c.deleteSigned("", filter, o.Identity, o.EnableSigning)
+	}
 	name := c.Name()
 	request := fmt.Sprintf(`mutation($filter: %sFilterArg) { delete_%s(filter: $filter) { _docID } }`, name, name)
-	res := c.st.execSigned(ctx, request, did(o.Identity), map[string]any{"filter": filter}, o.EnableSigning)
+	res := c.st.exec(ctx, request, o.Identity, map[string]any{"filter": filter})
 	if len(res.GQL.Errors) > 0 {
 		return nil, res.GQL.Errors[0]
 	}
@@ -288,15 +303,18 @@ func (c *Collection) PurgeByDocIDs(
 	for i, id := range docIDs {
 		ids[i] = id.String()
 	}
+	id, err := c.st.identity(o.Identity)
+	if err != nil {
+		return err
+	}
 	var a cargs
 	defer a.free()
 	idsJSON, err := a.json(ids)
 	if err != nil {
 		return err
 	}
-	_, err = result(C.purge_documents(
-		c.st.ptr, a.opt(c.st.txn), a.opt(did(o.Identity)), a.s(c.Name()), idsJSON,
-	), "purge_documents")
+	purge := C.DefraDocumentPurgeOptions{identity: id, collection_name: a.s(c.Name())}
+	_, err = result(C.defra_document_purge(c.st.target(), idsJSON, purge), "purge_documents")
 	return err
 }
 
@@ -307,21 +325,23 @@ func (c *Collection) Truncate(ctx context.Context, opts ...options.Enumerable[op
 		return err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	if o.Filter == nil {
-		_, err := result(C.truncate_collection(c.st.ptr, a.opt(did(o.Identity)), a.s(c.Name())), "truncate")
-		return err
-	}
-	filter := o.Filter
-	if text, ok := filter.(string); ok {
-		filter = json.RawMessage(text)
-	}
-	filterJSON, err := a.json(filter)
+	id, err := c.st.identity(o.Identity)
 	if err != nil {
 		return err
 	}
-	_, err = result(C.truncate_collection_with_filter(c.st.ptr, a.opt(did(o.Identity)), a.s(c.Name()), filterJSON), "truncate")
+	var a cargs
+	defer a.free()
+	truncate := C.DefraCollectionTruncateOptions{identity: id, collection_name: a.s(c.Name())}
+	if o.Filter != nil {
+		filter := o.Filter
+		if text, ok := filter.(string); ok {
+			filter = json.RawMessage(text)
+		}
+		if truncate.filter_json, err = a.json(filter); err != nil {
+			return err
+		}
+	}
+	_, err = result(C.defra_collection_truncate(c.st.target(), truncate), "truncate")
 	return err
 }
 
@@ -334,9 +354,15 @@ func (c *Collection) DeleteDocument(
 	opts ...options.Enumerable[options.DeleteDocumentOptions],
 ) (bool, error) {
 	o := newOptions(opts...)
+	if o.EnableSigning.HasValue() {
+		if _, err := c.deleteSigned(docID.String(), nil, o.Identity, o.EnableSigning); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	name := c.Name()
 	request := fmt.Sprintf(`mutation { delete_%s(docID: %q) { _docID } }`, name, docID.String())
-	res := c.st.execSigned(ctx, request, did(o.Identity), nil, o.EnableSigning)
+	res := c.st.exec(ctx, request, o.Identity, nil)
 	if len(res.GQL.Errors) > 0 {
 		return false, res.GQL.Errors[0]
 	}
@@ -356,7 +382,7 @@ func (c *Collection) ExistsDocument(
 	o := newOptions(opts...)
 	name := c.Name()
 	request := fmt.Sprintf(`query { %s(docID: %q) { _docID } }`, name, docID.String())
-	res := c.st.exec(ctx, request, did(o.Identity), nil)
+	res := c.st.exec(ctx, request, o.Identity, nil)
 	if len(res.GQL.Errors) > 0 {
 		return false, res.GQL.Errors[0]
 	}
@@ -384,12 +410,15 @@ func (c *Collection) UpdateDocumentsWithFilter(
 			return nil, fmt.Errorf("defra: update filter: %w", err)
 		}
 	}
+	if o.EnableSigning.HasValue() {
+		return c.updateWithFilterSigned(filter, updater, o.Identity, o.EnableSigning)
+	}
 	name := c.Name()
 	request := fmt.Sprintf(
 		`mutation($filter: %sFilterArg, $input: %sMutationInputArg) { update_%s(filter: $filter, input: $input) { _docID } }`,
 		name, name, name,
 	)
-	res := c.st.execSigned(ctx, request, did(o.Identity), map[string]any{"filter": filter, "input": input}, o.EnableSigning)
+	res := c.st.exec(ctx, request, o.Identity, map[string]any{"filter": filter, "input": input})
 	if len(res.GQL.Errors) > 0 {
 		return nil, res.GQL.Errors[0]
 	}
@@ -400,14 +429,92 @@ func (c *Collection) UpdateDocumentsWithFilter(
 // docIDs is the `_docID` of each row data[key] holds.
 func docIDs(data any, key string) []string {
 	m, _ := data.(map[string]any)
-	rows, _ := m[key].([]any)
+	rows, _ := m[key].([]map[string]any)
 	ids := make([]string, 0, len(rows))
-	for _, r := range rows {
-		if row, ok := r.(map[string]any); ok {
-			if id, ok := row["_docID"].(string); ok {
-				ids = append(ids, id)
-			}
+	for _, row := range rows {
+		if id, ok := row["_docID"].(string); ok {
+			ids = append(ids, id)
 		}
 	}
 	return ids
+}
+
+// updateSigned updates the document docID names through the library's
+// document call, which takes a signing choice where GraphQL does not.
+func (c *Collection) updateSigned(
+	docID string,
+	updater string,
+	ident immutable.Option[identity.Identity],
+	enable immutable.Option[bool],
+) error {
+	id, err := c.st.identity(ident)
+	if err != nil {
+		return err
+	}
+	var a cargs
+	defer a.free()
+	update := C.DefraDocumentUpdateOptions{
+		identity:        id,
+		collection_name: a.s(c.Name()),
+		doc_id:          a.s(docID),
+		signing:         signing(enable),
+	}
+	_, err = result(C.defra_document_update(c.st.target(), a.s(updater), update), "update_"+c.Name())
+	return err
+}
+
+// updateWithFilterSigned is UpdateDocumentsWithFilter with a signing choice.
+func (c *Collection) updateWithFilterSigned(
+	filter any,
+	updater string,
+	ident immutable.Option[identity.Identity],
+	enable immutable.Option[bool],
+) (*client.UpdateResult, error) {
+	id, err := c.st.identity(ident)
+	if err != nil {
+		return nil, err
+	}
+	var a cargs
+	defer a.free()
+	update := C.DefraDocumentUpdateOptions{
+		identity:        id,
+		collection_name: a.s(c.Name()),
+		signing:         signing(enable),
+	}
+	if update.filter_json, err = a.json(filter); err != nil {
+		return nil, err
+	}
+	return call[*client.UpdateResult](C.defra_document_update(c.st.target(), a.s(updater), update), "update_"+c.Name())
+}
+
+// deleteSigned deletes the document docID names, or else those filter
+// matches, with a signing choice.
+func (c *Collection) deleteSigned(
+	docID string,
+	filter any,
+	ident immutable.Option[identity.Identity],
+	enable immutable.Option[bool],
+) (*client.DeleteResult, error) {
+	id, err := c.st.identity(ident)
+	if err != nil {
+		return nil, err
+	}
+	var a cargs
+	defer a.free()
+	del := C.DefraDocumentDeleteOptions{
+		identity:        id,
+		collection_name: a.s(c.Name()),
+		doc_id:          a.opt(docID),
+		signing:         signing(enable),
+	}
+	if docID == "" {
+		if del.filter_json, err = a.json(filter); err != nil {
+			return nil, err
+		}
+	}
+	raw, err := result(C.defra_document_delete(c.st.target(), del), "delete_"+c.Name())
+	if err != nil || raw == "" {
+		return &client.DeleteResult{}, err
+	}
+	return decode[*client.DeleteResult](raw, "delete_"+c.Name())
 }

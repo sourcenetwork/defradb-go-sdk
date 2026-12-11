@@ -2,7 +2,7 @@ package defra
 
 /*
 #include <stdlib.h>
-#include "defra.h"
+#include "defradb.h"
 */
 import "C"
 
@@ -10,6 +10,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/sourcenetwork/defradb/acp/identity"
 	"github.com/sourcenetwork/defradb/client"
@@ -23,9 +25,24 @@ import (
 // offer return ErrNotSupported.
 type store struct {
 	ptr C.uintptr_t
-	txn string
+	// txn is the transaction handle, 0 for none.
+	txn C.uintptr_t
 	// self is the node's own identity, nil when it has none.
 	self identity.Identity
+	ids  *identities
+}
+
+// target is the handle calls take: the transaction, or else the node.
+func (s *store) target() C.uintptr_t {
+	if s.txn != 0 {
+		return s.txn
+	}
+	return s.ptr
+}
+
+// identity is the library handle of an option's identity, 0 for none.
+func (s *store) identity(id immutable.Option[identity.Identity]) (C.uintptr_t, error) {
+	return s.ids.handle(id)
 }
 
 // AddCollection adds the collections the GraphQL SDL describes.
@@ -35,15 +52,13 @@ func (s *store) AddCollection(
 	opts ...options.Enumerable[options.AddCollectionOptions],
 ) ([]client.CollectionVersion, error) {
 	o := newOptions(opts...)
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return nil, err
+	}
 	var a cargs
 	defer a.free()
-	var raw string
-	var err error
-	if s.txn != "" {
-		raw, err = result(C.add_schema_in_txn(s.ptr, a.s(s.txn), a.opt(did(o.Identity)), a.s(sdl)), "add_collection")
-	} else {
-		raw, err = result(C.add_schema(s.ptr, a.opt(did(o.Identity)), a.s(sdl)), "add_collection")
-	}
+	raw, err := result(C.defra_collection_add(s.target(), a.s(stripComments(sdl)), C.DefraCollectionAddOptions{identity: id}), "add_collection")
 	if err != nil {
 		return nil, err
 	}
@@ -62,58 +77,43 @@ func (s *store) ExecRequest(
 	if o.OperationName.HasValue() {
 		operation = o.OperationName.Value()
 	}
-	return s.execOperation(ctx, request, operation, did(o.Identity), o.Variables, immutable.None[bool]())
+	return s.execOperation(ctx, request, operation, o.Identity, o.Variables)
 }
 
-// exec runs request as identityDID with variables.
-func (s *store) exec(ctx context.Context, request string, identityDID string, variables map[string]any) *client.RequestResult {
-	return s.execOperation(ctx, request, "", identityDID, variables, immutable.None[bool]())
-}
-
-// execSigned is exec with a write's signing override: none keeps the node's
-// own setting.
-func (s *store) execSigned(
+// exec runs request as id with variables.
+func (s *store) exec(
 	ctx context.Context,
 	request string,
-	identityDID string,
+	id immutable.Option[identity.Identity],
 	variables map[string]any,
-	signing immutable.Option[bool],
 ) *client.RequestResult {
-	return s.execOperation(ctx, request, "", identityDID, variables, signing)
+	return s.execOperation(ctx, request, "", id, variables)
 }
 
 func (s *store) execOperation(
 	ctx context.Context,
 	request string,
 	operation string,
-	identityDID string,
+	id immutable.Option[identity.Identity],
 	variables map[string]any,
-	signing immutable.Option[bool],
 ) *client.RequestResult {
+	ident, err := s.identity(id)
+	if err != nil {
+		return errResult(err)
+	}
 	var a cargs
 	defer a.free()
-	var vars *C.char
+	opts := C.DefraQueryOptions{identity: ident, operation_name: a.opt(operation)}
 	if len(variables) > 0 {
-		v, err := a.json(variables)
-		if err != nil {
+		if opts.variables, err = a.json(variables); err != nil {
 			return errResult(err)
 		}
-		vars = v
 	}
-	override := C.int(-1)
-	if signing.HasValue() {
-		override = 0
-		if signing.Value() {
-			override = 1
-		}
-	}
-	r := C.exec_request_with_signing(
-		s.ptr, a.opt(s.txn), a.opt(identityDID), a.s(request), a.opt(operation), vars, nil, override,
-	)
+	r := C.defra_query_execute(s.target(), a.s(request), opts)
 	if r.status == 2 {
-		id := C.GoString(r.value)
-		C.defra_free_string(r.value)
-		return &client.RequestResult{Subscription: subscribe(ctx, id)}
+		subID := C.GoString(r.value)
+		C.defra_result_free(&r)
+		return &client.RequestResult{Subscription: subscribe(ctx, subID)}
 	}
 	raw, err := result(r, "exec_request")
 	if err != nil {
@@ -131,14 +131,64 @@ func gqlResult(raw string) client.GQLResult {
 		} `json:"errors"`
 		Extensions *client.GQLExtensions `json:"extensions"`
 	}
-	if err := json.Unmarshal([]byte(raw), &response); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&response); err != nil {
 		return client.GQLResult{Errors: []error{err}}
 	}
-	out := client.GQLResult{Data: response.Data, Extensions: response.Extensions}
+	out := client.GQLResult{Data: goShaped(response.Data), Extensions: response.Extensions}
 	for _, e := range response.Errors {
 		out.Errors = append(out.Errors, fmt.Errorf("%s", e.Message))
 	}
 	return out
+}
+
+// stripComments drops whole-line `#` comments from sdl. The library's parser
+// can read a comment ending in `word:` as a field.
+func stripComments(sdl string) string {
+	lines := strings.Split(sdl, "\n")
+	kept := lines[:0]
+	for _, line := range lines {
+		if !strings.HasPrefix(strings.TrimSpace(line), "#") {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
+}
+
+// goShaped gives decoded GraphQL data the types Go defra returns, so callers
+// written against it keep working: object lists as []map[string]any, an
+// integer as int64 (uint64 past its range) and any other number as float64.
+func goShaped(v any) any {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, e := range v {
+			v[k] = goShaped(e)
+		}
+		return v
+	case []any:
+		rows := make([]map[string]any, 0, len(v))
+		for i, e := range v {
+			v[i] = goShaped(e)
+			if row, ok := v[i].(map[string]any); ok {
+				rows = append(rows, row)
+			}
+		}
+		if len(rows) != len(v) {
+			return v
+		}
+		return rows
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n
+		}
+		if n, err := strconv.ParseUint(v.String(), 10, 64); err == nil {
+			return n
+		}
+		f, _ := v.Float64()
+		return f
+	}
+	return v
 }
 
 func errResult(err error) *client.RequestResult {
@@ -152,31 +202,18 @@ func (s *store) GetCollectionByName(
 	opts ...options.Enumerable[options.GetCollectionByNameOptions],
 ) (client.Collection, error) {
 	o := newOptions(opts...)
-	if s.txn != "" {
-		selector := options.GetCollections().SetCollectionName(string(name))
-		if o.Identity.HasValue() {
-			selector.SetIdentity(o.Identity.Value())
-		}
-		found, err := s.GetCollections(ctx, selector)
-		if err != nil {
-			return nil, err
-		}
-		if len(found) == 0 {
-			return nil, client.NewErrCollectionNotFoundForName(string(name))
-		}
-		return found[0], nil
+	selector := options.GetCollections().SetCollectionName(string(name))
+	if o.Identity.HasValue() {
+		selector.SetIdentity(o.Identity.Value())
 	}
-	var a cargs
-	defer a.free()
-	raw, err := result(C.get_collection_by_name(s.ptr, a.opt(did(o.Identity)), a.s(string(name))), "get_collection_by_name")
+	found, err := s.GetCollections(ctx, selector)
 	if err != nil {
 		return nil, err
 	}
-	version, err := decode[client.CollectionVersion](raw, "get_collection_by_name")
-	if err != nil {
-		return nil, err
+	if len(found) == 0 {
+		return nil, client.NewErrCollectionNotFoundForName(string(name))
 	}
-	return &Collection{st: *s, version: version}, nil
+	return found[0], nil
 }
 
 // GetCollections is the collections the options select: active ones unless
@@ -186,15 +223,12 @@ func (s *store) GetCollections(
 	opts ...options.Enumerable[options.GetCollectionsOptions],
 ) ([]client.Collection, error) {
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	var raw string
-	var err error
-	if s.txn != "" {
-		raw, err = result(C.get_collections_in_txn(s.ptr, a.s(s.txn), a.opt(did(o.Identity))), "get_collections")
-	} else {
-		raw, err = result(C.get_collections(s.ptr, a.opt(did(o.Identity))), "get_collections")
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return nil, err
 	}
+	describe := C.DefraCollectionDescribeOptions{identity: id, collection_get_inactive: 1}
+	raw, err := result(C.defra_collection_describe(s.target(), describe), "get_collections")
 	if err != nil {
 		return nil, err
 	}
@@ -227,17 +261,21 @@ func (s *store) AddView(
 	sdl string,
 	opts ...options.Enumerable[options.AddViewOptions],
 ) ([]client.CollectionVersion, error) {
-	if s.txn != "" {
+	if s.txn != 0 {
 		return nil, errNotSupported("AddView in a transaction")
 	}
 	o := newOptions(opts...)
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return nil, err
+	}
 	var a cargs
 	defer a.free()
-	var transform *C.char
+	view := C.DefraViewAddOptions{identity: id}
 	if o.TransformCID.HasValue() {
-		transform = a.s(o.TransformCID.Value())
+		view.transform_cid = a.s(o.TransformCID.Value())
 	}
-	raw, err := result(C.add_view(s.ptr, a.opt(did(o.Identity)), a.s(gqlQuery), a.s(sdl), transform), "add_view")
+	raw, err := result(C.defra_view_add(s.target(), a.s(gqlQuery), a.s(sdl), view), "add_view")
 	if err != nil {
 		return nil, err
 	}
@@ -251,18 +289,17 @@ func (s *store) AddLens(
 	opts ...options.Enumerable[options.AddLensOptions],
 ) (string, error) {
 	o := newOptions(opts...)
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return "", err
+	}
 	var a cargs
 	defer a.free()
 	lensJSON, err := a.json(lens)
 	if err != nil {
 		return "", err
 	}
-	var raw string
-	if s.txn != "" {
-		raw, err = result(C.lens_add_in_txn(s.ptr, a.s(s.txn), a.opt(did(o.Identity)), lensJSON), "add_lens")
-	} else {
-		raw, err = result(C.lens_add(s.ptr, a.opt(did(o.Identity)), lensJSON), "add_lens")
-	}
+	raw, err := result(C.defra_lens_add(s.target(), lensJSON, C.DefraLensOptions{identity: id}), "add_lens")
 	if err != nil {
 		return "", err
 	}

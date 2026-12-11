@@ -2,13 +2,14 @@ package defra
 
 /*
 #include <stdlib.h>
-#include "defra.h"
+#include "defradb.h"
 */
 import "C"
 
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	"github.com/sourcenetwork/defradb/client"
 	"github.com/sourcenetwork/defradb/client/options"
@@ -31,9 +32,13 @@ func (s *store) PatchCollection(
 		return err
 	}
 	o := newOptions(opts...)
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return err
+	}
 	var a cargs
 	defer a.free()
-	_, err := result(C.patch_collection(s.ptr, a.opt(did(o.Identity)), nil, a.s(patch)), "patch_collection")
+	_, err = result(C.defra_collection_patch(s.target(), a.s(patch), C.DefraCollectionPatchOptions{identity: id}), "patch_collection")
 	return err
 }
 
@@ -45,19 +50,17 @@ func (s *store) DeleteCollection(
 	opts ...options.Enumerable[options.DeleteCollectionOptions],
 ) error {
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	namesJSON, err := a.json(names)
+	id, err := s.identity(o.Identity)
 	if err != nil {
 		return err
 	}
-	if s.txn != "" {
-		_, err = result(C.delete_collections_in_txn(
-			s.ptr, a.s(s.txn), a.opt(did(o.Identity)), namesJSON, C.bool(o.ActiveOnly),
-		), "delete_collection")
-	} else {
-		_, err = result(C.delete_collections(s.ptr, a.opt(did(o.Identity)), namesJSON, C.bool(o.ActiveOnly)), "delete_collection")
+	var a cargs
+	defer a.free()
+	del := C.DefraCollectionDeleteOptions{identity: id}
+	if o.ActiveOnly {
+		del.active_only = 1
 	}
+	_, err = result(C.defra_collection_delete(s.target(), a.list(names), del), "delete_collection")
 	return err
 }
 
@@ -72,9 +75,14 @@ func (s *store) SetActiveCollectionVersion(
 		return err
 	}
 	o := newOptions(opts...)
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return err
+	}
 	var a cargs
 	defer a.free()
-	_, err := result(C.set_active_collection_version(s.ptr, a.opt(did(o.Identity)), a.s(versionID)), "set_active_collection_version")
+	set := C.DefraCollectionSetActiveOptions{identity: id}
+	_, err = result(C.defra_collection_set_active(s.target(), a.s(versionID), set), "set_active_collection_version")
 	return err
 }
 
@@ -88,16 +96,17 @@ func (s *store) RefreshViews(ctx context.Context, opts ...options.Enumerable[opt
 	if err := s.outsideTxn("RefreshViews"); err != nil {
 		return err
 	}
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return err
+	}
 	var a cargs
 	defer a.free()
-	var names *C.char
+	refresh := C.DefraViewRefreshOptions{identity: id}
 	if o.CollectionName.HasValue() {
-		var err error
-		if names, err = a.json(map[string][]string{"Names": {o.CollectionName.Value()}}); err != nil {
-			return err
-		}
+		refresh.collection_name = a.s(o.CollectionName.Value())
 	}
-	_, err := result(C.refresh_views(s.ptr, a.opt(did(o.Identity)), names), "refresh_views")
+	_, err = result(C.defra_view_refresh(s.target(), refresh), "refresh_views")
 	return err
 }
 
@@ -109,6 +118,10 @@ func (s *store) SetMigration(
 	opts ...options.Enumerable[options.SetMigrationOptions],
 ) (string, error) {
 	o := newOptions(opts...)
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return "", err
+	}
 	var a cargs
 	defer a.free()
 	if config.Lens.Lenses == nil {
@@ -118,24 +131,20 @@ func (s *store) SetMigration(
 	if err != nil {
 		return "", err
 	}
-	if s.txn != "" {
-		return result(C.set_migration_in_txn(s.ptr, a.s(s.txn), a.opt(did(o.Identity)), configJSON), "set_migration")
-	}
-	return result(C.set_migration(s.ptr, a.opt(did(o.Identity)), configJSON), "set_migration")
+	return result(C.defra_lens_set(
+		s.target(), a.s(config.SourceCollectionVersionID), a.s(config.DestinationCollectionVersionID),
+		configJSON, C.DefraLensOptions{identity: id},
+	), "set_migration")
 }
 
 // ListLenses is every stored lens, by ID.
 func (s *store) ListLenses(ctx context.Context, opts ...options.Enumerable[options.ListLensesOptions]) (map[string]lensmodel.Lens, error) {
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	var r C.struct_FfiResult
-	if s.txn != "" {
-		r = C.lens_list_in_txn(s.ptr, a.s(s.txn), a.opt(did(o.Identity)))
-	} else {
-		r = C.lens_list(s.ptr, a.opt(did(o.Identity)))
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return nil, err
 	}
-	raw, err := call[map[string]json.RawMessage](r, "list_lenses")
+	raw, err := call[map[string]json.RawMessage](C.defra_lens_list(s.target(), C.DefraLensOptions{identity: id}), "list_lenses")
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +180,7 @@ func (s *store) BasicImport(ctx context.Context, filepath string) error {
 	}
 	var a cargs
 	defer a.free()
-	_, err := result(C.basic_import(s.ptr, a.s(filepath)), "basic_import")
+	_, err := result(C.defra_backup_import(s.target(), a.s(filepath), C.DefraBackupImportOptions{}), "basic_import")
 	return err
 }
 
@@ -183,16 +192,11 @@ func (s *store) BasicExport(ctx context.Context, filepath string, opts ...option
 	o := newOptions(opts...)
 	var a cargs
 	defer a.free()
-	config, err := a.json(client.BackupConfig{
-		Filepath:    filepath,
-		Format:      o.Format,
-		Pretty:      o.Pretty,
-		Collections: o.Collections,
-	})
-	if err != nil {
-		return err
+	export := C.DefraBackupExportOptions{collections: a.opt(strings.Join(o.Collections, ",")), format: a.opt(o.Format)}
+	if o.Pretty {
+		export.pretty = 1
 	}
-	_, err = result(C.basic_export(s.ptr, config), "basic_export")
+	_, err := result(C.defra_backup_export(s.target(), a.s(filepath), export), "basic_export")
 	return err
 }
 
@@ -202,7 +206,9 @@ func (s *store) ListActions(ctx context.Context, opts ...options.Enumerable[opti
 		return nil, err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	return call[[]client.ActionExecution](C.list_actions(s.ptr, a.opt(did(o.Identity))), "list_actions")
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return nil, err
+	}
+	return call[[]client.ActionExecution](C.defra_action_list(s.target(), C.DefraActionListOptions{identity: id}), "list_actions")
 }

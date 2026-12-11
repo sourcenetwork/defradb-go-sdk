@@ -2,7 +2,7 @@ package defra
 
 /*
 #include <stdlib.h>
-#include "defra.h"
+#include "defradb.h"
 */
 import "C"
 
@@ -29,9 +29,15 @@ func (s *store) AddDACPolicy(
 		return client.AddPolicyResult{}, err
 	}
 	o := newOptions(opts...)
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return client.AddPolicyResult{}, err
+	}
 	var a cargs
 	defer a.free()
-	return call[client.AddPolicyResult](C.add_dac_policy(s.ptr, a.s(did(o.Identity)), a.s(policy)), "add_dac_policy")
+	return call[client.AddPolicyResult](
+		C.defra_acp_dac_policy_add(s.target(), a.s(policy), C.DefraDacPolicyAddOptions{identity: id}), "add_dac_policy",
+	)
 }
 
 // AddDACActorRelationship gives targetActor relation on the document.
@@ -47,12 +53,16 @@ func (s *store) AddDACActorRelationship(
 		return client.AddActorRelationshipResult{}, err
 	}
 	o := newOptions(opts...)
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return client.AddActorRelationshipResult{}, err
+	}
 	var a cargs
 	defer a.free()
-	added, err := call[struct{ Added bool }](C.add_dac_actor_relationship(
-		s.ptr, a.s(did(o.Identity)), a.s(targetActor), a.s(collectionName), a.s(docID), a.s(relation),
+	return call[client.AddActorRelationshipResult](C.defra_acp_dac_relationship_add(
+		s.target(), a.s(collectionName), a.s(docID), a.s(relation), a.s(targetActor),
+		C.DefraDacRelationshipOptions{identity: id},
 	), "add_dac_actor_relationship")
-	return client.AddActorRelationshipResult{ExistedAlready: !added.Added}, err
 }
 
 // DeleteDACActorRelationship takes relation on the document from targetActor.
@@ -68,12 +78,16 @@ func (s *store) DeleteDACActorRelationship(
 		return client.DeleteActorRelationshipResult{}, err
 	}
 	o := newOptions(opts...)
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return client.DeleteActorRelationshipResult{}, err
+	}
 	var a cargs
 	defer a.free()
-	deleted, err := call[struct{ Deleted bool }](C.delete_dac_actor_relationship(
-		s.ptr, a.s(did(o.Identity)), a.s(targetActor), a.s(collectionName), a.s(docID), a.s(relation),
+	return call[client.DeleteActorRelationshipResult](C.defra_acp_dac_relationship_delete(
+		s.target(), a.s(collectionName), a.s(docID), a.s(relation), a.s(targetActor),
+		C.DefraDacRelationshipOptions{identity: id},
 	), "delete_dac_actor_relationship")
-	return client.DeleteActorRelationshipResult{RecordFound: deleted.Deleted}, err
 }
 
 // AddNACActorRelationship gives targetActor relation on the node.
@@ -87,12 +101,15 @@ func (s *store) AddNACActorRelationship(
 		return client.AddActorRelationshipResult{}, err
 	}
 	o := newOptions(opts...)
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return client.AddActorRelationshipResult{}, err
+	}
 	var a cargs
 	defer a.free()
-	added, err := call[struct{ Added bool }](C.add_nac_actor_relationship(
-		s.ptr, a.s(did(o.Identity)), a.s(relation), a.s(targetActor),
+	return call[client.AddActorRelationshipResult](C.defra_acp_nac_relationship_add(
+		s.target(), a.s(relation), a.s(targetActor), C.DefraNacRelationshipOptions{identity: id},
 	), "add_nac_actor_relationship")
-	return client.AddActorRelationshipResult{ExistedAlready: !added.Added}, err
 }
 
 // DeleteNACActorRelationship takes relation on the node from targetActor.
@@ -106,12 +123,15 @@ func (s *store) DeleteNACActorRelationship(
 		return client.DeleteActorRelationshipResult{}, err
 	}
 	o := newOptions(opts...)
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return client.DeleteActorRelationshipResult{}, err
+	}
 	var a cargs
 	defer a.free()
-	deleted, err := call[struct{ Deleted bool }](C.delete_nac_actor_relationship(
-		s.ptr, a.s(did(o.Identity)), a.s(relation), a.s(targetActor),
+	return call[client.DeleteActorRelationshipResult](C.defra_acp_nac_relationship_delete(
+		s.target(), a.s(relation), a.s(targetActor), C.DefraNacRelationshipOptions{identity: id},
 	), "delete_nac_actor_relationship")
-	return client.DeleteActorRelationshipResult{RecordFound: deleted.Deleted}, err
 }
 
 // ReEnableNAC turns node access control back on after DisableNAC.
@@ -120,9 +140,11 @@ func (s *store) ReEnableNAC(ctx context.Context, opts ...options.Enumerable[opti
 		return err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	_, err := result(C.re_enable_nac(s.ptr, a.s(did(o.Identity))), "re_enable_nac")
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return err
+	}
+	_, err = result(C.defra_acp_nac_re_enable(s.target(), C.DefraNacOptions{identity: id}), "re_enable_nac")
 	return err
 }
 
@@ -132,9 +154,11 @@ func (s *store) DisableNAC(ctx context.Context, opts ...options.Enumerable[optio
 		return err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	_, err := result(C.disable_nac(s.ptr, a.s(did(o.Identity))), "disable_nac")
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return err
+	}
+	_, err = result(C.defra_acp_nac_disable(s.target(), C.DefraNacOptions{identity: id}), "disable_nac")
 	return err
 }
 
@@ -145,11 +169,13 @@ func (s *store) GetNACStatus(
 	opts ...options.Enumerable[options.GetNACStatusOptions],
 ) (client.NACStatusResult, error) {
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return client.NACStatusResult{}, err
+	}
 	info, err := call[struct {
 		Status string `json:"status"`
-	}](C.get_nac_status(s.ptr, a.opt(did(o.Identity))), "get_nac_status")
+	}](C.defra_acp_nac_status(s.target(), C.DefraNacOptions{identity: id}), "get_nac_status")
 	return client.NACStatusResult{Status: info.Status}, err
 }
 
@@ -157,12 +183,18 @@ func (s *store) GetNACStatus(
 // library gives its DID; the public key comes from the identity the node was
 // started with.
 func (s *store) GetNodeIdentity(ctx context.Context) (immutable.Option[identity.PublicRawIdentity], error) {
-	got, err := call[struct {
-		DID string `json:"did"`
-	}](C.get_node_identity(s.ptr), "get_node_identity")
-	if err != nil && strings.Contains(err.Error(), "node identity not configured") {
+	// Without one Go DefraDB has no identity.
+	if s.self == nil {
 		return immutable.None[identity.PublicRawIdentity](), nil
 	}
+	raw, err := result(C.defra_node_identity(s.ptr), "get_node_identity")
+	// A node without an identity answers with a plain message, not JSON.
+	if err != nil || !strings.HasPrefix(strings.TrimSpace(raw), "{") {
+		return immutable.None[identity.PublicRawIdentity](), err
+	}
+	got, err := decode[struct {
+		DID string `json:"DID"`
+	}](raw, "get_node_identity")
 	if err != nil || got.DID == "" {
 		return immutable.None[identity.PublicRawIdentity](), err
 	}
@@ -183,16 +215,15 @@ func (s *store) VerifySignature(
 		return fmt.Errorf("defra: verify_signature: no public key")
 	}
 	o := newOptions(opts...)
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return err
+	}
 	var a cargs
 	defer a.free()
-	keyType, key := a.s(string(pubKey.Type())), a.s(pubKey.String())
-	var err error
-	if s.txn != "" {
-		_, err = result(C.block_verify_signature_in_txn(
-			s.ptr, a.s(s.txn), keyType, key, a.s(blockCid), a.opt(did(o.Identity)),
-		), "verify_signature")
-	} else {
-		_, err = result(C.block_verify_signature(s.ptr, keyType, key, a.s(blockCid), a.opt(did(o.Identity))), "verify_signature")
-	}
+	_, err = result(C.defra_block_verify(
+		s.target(), a.s(blockCid), a.s(string(pubKey.Type())), a.s(pubKey.String()),
+		C.DefraBlockVerifyOptions{identity: id},
+	), "verify_signature")
 	return err
 }

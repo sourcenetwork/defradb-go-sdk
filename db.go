@@ -2,13 +2,12 @@ package defra
 
 /*
 #include <stdlib.h>
-#include "defra.h"
+#include "defradb.h"
 */
 import "C"
 
 import (
 	"context"
-	"strconv"
 	"sync"
 	"time"
 
@@ -33,17 +32,25 @@ var (
 )
 
 // openDB is the database the node handle ptr names, its events relayed to a
-// Go bus. self is the identity the node was started with, if any.
-func openDB(ptr C.uintptr_t, self identity.Identity) (*DB, error) {
-	events, err := startRelay(ptr)
+// Go bus. self is the identity the node was started with, if any; ids
+// caches the identity handles its calls use and is freed on Close.
+func openDB(ptr C.uintptr_t, self identity.Identity, ids *identities) (*DB, error) {
+	var ident C.uintptr_t
+	if self != nil {
+		var err error
+		if ident, err = ids.identityPtr(self); err != nil {
+			return nil, err
+		}
+	}
+	events, err := startRelay(ptr, ident)
 	if err != nil {
 		return nil, err
 	}
-	return &DB{store: store{ptr: ptr, self: self}, events: events}, nil
+	return &DB{store: store{ptr: ptr, self: self, ids: ids}, events: events}, nil
 }
 
 // Events is the database's event bus: update, merge-complete,
-// topic-peer-event and se-artifact-received events.
+// replicator-completed, topic-peer-event and se-artifact-received events.
 func (d *DB) Events() event.Bus {
 	return d.events.bus
 }
@@ -53,7 +60,8 @@ func (d *DB) Events() event.Bus {
 func (d *DB) Close() {
 	d.closed.Do(func() {
 		d.events.stop()
-		_, _ = result(C.node_close(d.ptr), "close")
+		_, _ = result(C.defra_node_close(d.ptr), "close")
+		d.ids.free()
 	})
 }
 
@@ -71,27 +79,28 @@ func (d *DB) GetNodeIdentityToken(ctx context.Context, audience immutable.Option
 	return full.NewToken(24*time.Hour, audience, immutable.None[string]())
 }
 
-// RebuildCollectionIndexes does nothing: every write keeps the collection's
-// indexes, so they never need rebuilding.
+// RebuildCollectionIndexes only checks the collection exists, as Go defra
+// does: every write keeps the collection's indexes, so they never need
+// rebuilding.
 func (d *DB) RebuildCollectionIndexes(ctx context.Context, collectionName string) error {
-	return nil
+	_, err := d.GetCollectionByName(ctx, collectionName)
+	return err
 }
 
 // NewTxn begins a transaction; its writes land when it commits.
 func (d *DB) NewTxn(readOnly bool) (client.Txn, error) {
-	readonly := C.int32_t(0)
+	var opts C.DefraTransactionOptions
 	if readOnly {
-		readonly = 1
+		opts.read_only = 1
 	}
-	r := C.begin_txn(d.ptr, readonly)
+	r := C.defra_transaction_create(d.ptr, opts)
+	defer C.defra_new_txn_result_free(&r)
 	if r.status != 0 {
-		message := C.GoString(r.error)
-		C.defra_free_string(r.error)
-		return nil, ffiError("new_txn", message)
+		return nil, ffiError("new_txn", C.GoString(r.error))
 	}
-	id := C.GoString(r.txn_id)
-	C.defra_free_string(r.txn_id)
-	return &Txn{store: store{ptr: d.ptr, txn: id, self: d.self}, started: time.Now()}, nil
+	st := d.store
+	st.txn = C.uintptr_t(r.txn_ptr)
+	return &Txn{store: st, started: time.Now()}, nil
 }
 
 // Txn is a transaction: Go's `client.Txn`, a store whose writes land when
@@ -101,10 +110,9 @@ type Txn struct {
 	started time.Time
 }
 
-// ID is the transaction's identifier.
+// ID is the transaction's handle.
 func (t *Txn) ID() uint64 {
-	id, _ := strconv.ParseUint(t.txn, 10, 64)
-	return id
+	return uint64(t.txn)
 }
 
 // StartTS is when the transaction began.
@@ -114,15 +122,11 @@ func (t *Txn) StartTS() time.Time {
 
 // Commit commits the transaction.
 func (t *Txn) Commit() error {
-	var a cargs
-	defer a.free()
-	_, err := result(C.commit_txn(t.ptr, a.s(t.txn)), "commit")
+	_, err := result(C.defra_transaction_commit(t.txn), "commit")
 	return err
 }
 
 // Discard discards the transaction: nothing it wrote lands.
 func (t *Txn) Discard() {
-	var a cargs
-	defer a.free()
-	_, _ = result(C.rollback_txn(t.ptr, a.s(t.txn)), "discard")
+	C.defra_transaction_discard(t.txn)
 }

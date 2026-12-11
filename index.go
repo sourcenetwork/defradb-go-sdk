@@ -2,14 +2,12 @@ package defra
 
 /*
 #include <stdlib.h>
-#include "defra.h"
+#include "defradb.h"
 */
 import "C"
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 
 	"github.com/sourcenetwork/defradb/client"
 	"github.com/sourcenetwork/defradb/client/options"
@@ -24,19 +22,13 @@ func (s *store) ListIndexes(
 		return nil, err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	raw, err := call[map[client.CollectionName][]json.RawMessage](C.list_all_indexes(s.ptr, a.opt(did(o.Identity))), "list_indexes")
+	id, err := s.identity(o.Identity)
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[client.CollectionName][]client.ListIndexesResult, len(raw))
-	for name, entries := range raw {
-		if out[name], err = indexResults(entries); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
+	return call[map[client.CollectionName][]client.ListIndexesResult](
+		C.defra_index_list(s.target(), C.DefraIndexListOptions{identity: id}), "list_indexes",
+	)
 }
 
 // ListAllEncryptedIndexes is every collection's encrypted indexes, by
@@ -49,10 +41,12 @@ func (s *store) ListAllEncryptedIndexes(
 		return nil, err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return nil, err
+	}
 	return call[map[client.CollectionName][]client.EncryptedIndexDescription](
-		C.list_all_encrypted_indexes(s.ptr, a.opt(did(o.Identity))), "list_all_encrypted_indexes",
+		C.defra_encrypted_index_list(s.target(), C.DefraEncryptedIndexListOptions{identity: id}), "list_all_encrypted_indexes",
 	)
 }
 
@@ -70,15 +64,24 @@ func (c *Collection) NewIndex(
 		return client.IndexDescription{}, err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	input, err := a.json(map[string]any{"Name": req.Name, "Fields": req.Fields, "Unique": req.Unique})
+	id, err := c.st.identity(o.Identity)
 	if err != nil {
 		return client.IndexDescription{}, err
 	}
-	return call[client.IndexDescription](
-		C.create_index(c.st.ptr, a.opt(did(o.Identity)), a.s(c.Name()), input), "new_index",
-	)
+	var a cargs
+	defer a.free()
+	fields := make([]string, len(req.Fields))
+	for i, f := range req.Fields {
+		fields[i] = f.Name
+		if f.Descending {
+			fields[i] += ":DESC"
+		}
+	}
+	index := C.DefraIndexNewOptions{identity: id, collection_name: a.s(c.Name()), name: a.opt(req.Name)}
+	if req.Unique {
+		index.unique = 1
+	}
+	return call[client.IndexDescription](C.defra_index_new(c.st.target(), a.list(fields), index), "new_index")
 }
 
 // DeleteIndex drops the index named indexName.
@@ -91,9 +94,14 @@ func (c *Collection) DeleteIndex(
 		return err
 	}
 	o := newOptions(opts...)
+	id, err := c.st.identity(o.Identity)
+	if err != nil {
+		return err
+	}
 	var a cargs
 	defer a.free()
-	_, err := result(C.delete_index(c.st.ptr, a.opt(did(o.Identity)), a.s(c.Name()), a.s(indexName)), "delete_index")
+	del := C.DefraIndexDeleteOptions{identity: id, collection_name: a.s(c.Name())}
+	_, err = result(C.defra_index_delete(c.st.target(), a.s(indexName), del), "delete_index")
 	return err
 }
 
@@ -106,13 +114,14 @@ func (c *Collection) ListIndexes(
 		return nil, err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	raw, err := call[[]json.RawMessage](C.get_indexes(c.st.ptr, a.opt(did(o.Identity)), a.s(c.Name())), "list_indexes")
+	id, err := c.st.identity(o.Identity)
 	if err != nil {
 		return nil, err
 	}
-	return indexResults(raw)
+	var a cargs
+	defer a.free()
+	list := C.DefraIndexListOptions{identity: id, collection_name: a.s(c.Name())}
+	return call[[]client.ListIndexesResult](C.defra_index_list(c.st.target(), list), "list_indexes")
 }
 
 // NewEncryptedIndex adds the encrypted index desc describes.
@@ -125,10 +134,15 @@ func (c *Collection) NewEncryptedIndex(
 		return client.EncryptedIndexDescription{}, err
 	}
 	o := newOptions(opts...)
+	id, err := c.st.identity(o.Identity)
+	if err != nil {
+		return client.EncryptedIndexDescription{}, err
+	}
 	var a cargs
 	defer a.free()
+	index := C.DefraEncryptedIndexNewOptions{identity: id, collection_name: a.s(c.Name())}
 	return call[client.EncryptedIndexDescription](
-		C.add_encrypted_index(c.st.ptr, a.opt(did(o.Identity)), a.s(c.Name()), a.s(desc.FieldName)), "new_encrypted_index",
+		C.defra_encrypted_index_new(c.st.target(), a.s(desc.FieldName), index), "new_encrypted_index",
 	)
 }
 
@@ -142,9 +156,14 @@ func (c *Collection) DeleteEncryptedIndex(
 		return err
 	}
 	o := newOptions(opts...)
+	id, err := c.st.identity(o.Identity)
+	if err != nil {
+		return err
+	}
 	var a cargs
 	defer a.free()
-	_, err := result(C.delete_encrypted_index(c.st.ptr, a.opt(did(o.Identity)), a.s(c.Name()), a.s(fieldName)), "delete_encrypted_index")
+	del := C.DefraEncryptedIndexDeleteOptions{identity: id, collection_name: a.s(c.Name())}
+	_, err = result(C.defra_encrypted_index_delete(c.st.target(), a.s(fieldName), del), "delete_encrypted_index")
 	return err
 }
 
@@ -157,29 +176,14 @@ func (c *Collection) ListEncryptedIndexes(
 		return nil, err
 	}
 	o := newOptions(opts...)
+	id, err := c.st.identity(o.Identity)
+	if err != nil {
+		return nil, err
+	}
 	var a cargs
 	defer a.free()
+	list := C.DefraEncryptedIndexListOptions{identity: id, collection_name: a.s(c.Name())}
 	return call[[]client.EncryptedIndexDescription](
-		C.list_encrypted_indexes(c.st.ptr, a.opt(did(o.Identity)), a.s(c.Name())), "list_encrypted_indexes",
+		C.defra_encrypted_index_list(c.st.target(), list), "list_encrypted_indexes",
 	)
-}
-
-// indexResults reads the library's index list, which holds each index's
-// description fields beside its collection name and execution.
-func indexResults(entries []json.RawMessage) ([]client.ListIndexesResult, error) {
-	out := make([]client.ListIndexesResult, len(entries))
-	for i, entry := range entries {
-		if err := json.Unmarshal(entry, &out[i].Description); err != nil {
-			return nil, fmt.Errorf("defra: list_indexes: %w", err)
-		}
-		var rest struct {
-			CollectionName string
-			Execution      client.ActionExecution
-		}
-		if err := json.Unmarshal(entry, &rest); err != nil {
-			return nil, fmt.Errorf("defra: list_indexes: %w", err)
-		}
-		out[i].CollectionName, out[i].Execution = rest.CollectionName, rest.Execution
-	}
-	return out, nil
 }

@@ -2,13 +2,13 @@ package defra
 
 /*
 #include <stdlib.h>
-#include "defra.h"
+#include "defradb.h"
 */
 import "C"
 
 import (
 	"context"
-	"time"
+	"strings"
 
 	"github.com/sourcenetwork/defradb/client"
 	"github.com/sourcenetwork/defradb/client/options"
@@ -17,15 +17,14 @@ import (
 // Disconnect drops the connections to the peers at addresses.
 func (s *store) Disconnect(ctx context.Context, addresses []string, opts ...options.Enumerable[options.DisconnectOptions]) error {
 	o := newOptions(opts...)
-	for _, address := range addresses {
-		var a cargs
-		_, err := result(C.p2p_disconnect(s.ptr, a.opt(did(o.Identity)), a.s(address)), "disconnect")
-		a.free()
-		if err != nil {
-			return err
-		}
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return err
 	}
-	return nil
+	var a cargs
+	defer a.free()
+	_, err = result(C.defra_p2p_disconnect(s.target(), a.list(addresses), C.DefraP2POptions{identity: id}), "disconnect")
+	return err
 }
 
 // DeleteReplicator stops pushing the collections the options name (every
@@ -35,13 +34,14 @@ func (s *store) DeleteReplicator(ctx context.Context, id string, opts ...options
 		return err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	collections, err := a.json(nonNil(o.CollectionNames))
+	ident, err := s.identity(o.Identity)
 	if err != nil {
 		return err
 	}
-	_, err = result(C.p2p_delete_replicator(s.ptr, a.opt(did(o.Identity)), a.s(id), collections), "delete_replicator")
+	var a cargs
+	defer a.free()
+	del := C.DefraReplicatorDeleteOptions{identity: ident, collections: a.opt(strings.Join(o.CollectionNames, ","))}
+	_, err = result(C.defra_p2p_replicator_delete(s.target(), a.s(id), del), "delete_replicator")
 	return err
 }
 
@@ -51,33 +51,11 @@ func (s *store) ListReplicators(ctx context.Context, opts ...options.Enumerable[
 		return nil, err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	listed, err := call[[]struct {
-		ID               string   `json:"id"`
-		Address          string   `json:"address"`
-		Collections      []string `json:"collections"`
-		Status           uint8    `json:"status"`
-		LastStatusChange string   `json:"last_status_change"`
-	}](C.p2p_list_replicators(s.ptr, a.opt(did(o.Identity))), "list_replicators")
+	id, err := s.identity(o.Identity)
 	if err != nil {
 		return nil, err
 	}
-	replicators := make([]client.Replicator, len(listed))
-	for i, r := range listed {
-		replicators[i] = client.Replicator{
-			ID:            r.ID,
-			CollectionIDs: r.Collections,
-			Status:        client.ReplicatorStatus(r.Status),
-		}
-		if r.Address != "" {
-			replicators[i].Addresses = []string{r.Address}
-		}
-		if at, err := time.Parse(time.RFC3339Nano, r.LastStatusChange); err == nil {
-			replicators[i].LastStatusChange = at
-		}
-	}
-	return replicators, nil
+	return call[[]client.Replicator](C.defra_p2p_replicator_list(s.target(), C.DefraP2POptions{identity: id}), "list_replicators")
 }
 
 // ListP2PCollections is the collections the node subscribes to.
@@ -86,9 +64,11 @@ func (s *store) ListP2PCollections(ctx context.Context, opts ...options.Enumerab
 		return nil, err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	return call[[]string](C.p2p_list_collections(s.ptr, a.opt(did(o.Identity))), "list_p2p_collections")
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return nil, err
+	}
+	return call[[]string](C.defra_p2p_collection_list(s.target(), C.DefraP2POptions{identity: id}), "list_p2p_collections")
 }
 
 // AddP2PDocuments subscribes the node to the documents docIDs names.
@@ -97,13 +77,13 @@ func (s *store) AddP2PDocuments(ctx context.Context, docIDs []string, opts ...op
 		return err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	ids, err := a.json(nonNil(docIDs))
+	id, err := s.identity(o.Identity)
 	if err != nil {
 		return err
 	}
-	_, err = result(C.p2p_add_documents(s.ptr, a.opt(did(o.Identity)), ids), "add_p2p_documents")
+	var a cargs
+	defer a.free()
+	_, err = result(C.defra_p2p_document_add(s.target(), a.list(docIDs), C.DefraP2POptions{identity: id}), "add_p2p_documents")
 	return err
 }
 
@@ -113,13 +93,13 @@ func (s *store) DeleteP2PDocuments(ctx context.Context, docIDs []string, opts ..
 		return err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	ids, err := a.json(nonNil(docIDs))
+	id, err := s.identity(o.Identity)
 	if err != nil {
 		return err
 	}
-	_, err = result(C.p2p_delete_documents(s.ptr, a.opt(did(o.Identity)), ids), "delete_p2p_documents")
+	var a cargs
+	defer a.free()
+	_, err = result(C.defra_p2p_document_delete(s.target(), a.list(docIDs), C.DefraP2POptions{identity: id}), "delete_p2p_documents")
 	return err
 }
 
@@ -129,13 +109,14 @@ func (s *store) ListP2PDocuments(ctx context.Context, opts ...options.Enumerable
 		return nil, err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	return call[[]string](C.p2p_list_documents(s.ptr, a.opt(did(o.Identity))), "list_p2p_documents")
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return nil, err
+	}
+	return call[[]string](C.defra_p2p_document_list(s.target(), C.DefraP2POptions{identity: id}), "list_p2p_documents")
 }
 
 // SyncDocuments fetches the documents docIDs names from the node's peers.
-// The library has no per-call block sync timeout.
 func (s *store) SyncDocuments(
 	ctx context.Context,
 	collectionName string,
@@ -149,13 +130,15 @@ func (s *store) SyncDocuments(
 	if err := s.outsideTxn("SyncDocuments"); err != nil {
 		return err
 	}
-	var a cargs
-	defer a.free()
-	ids, err := a.json(nonNil(docIDs))
+	id, err := s.identity(o.Identity)
 	if err != nil {
 		return err
 	}
-	_, err = result(C.p2p_sync_documents(s.ptr, a.opt(did(o.Identity)), a.s(collectionName), ids), "sync_documents")
+	var a cargs
+	defer a.free()
+	_, err = result(C.defra_p2p_document_sync(
+		s.target(), a.s(collectionName), a.list(docIDs), C.DefraP2PSyncOptions{identity: id},
+	), "sync_documents")
 	return err
 }
 
@@ -170,13 +153,15 @@ func (s *store) SyncCollectionVersions(
 		return err
 	}
 	o := newOptions(opts...)
-	var a cargs
-	defer a.free()
-	ids, err := a.json(nonNil(versionIDs))
+	id, err := s.identity(o.Identity)
 	if err != nil {
 		return err
 	}
-	_, err = result(C.p2p_sync_collection_versions(s.ptr, a.opt(did(o.Identity)), ids), "sync_collection_versions")
+	var a cargs
+	defer a.free()
+	_, err = result(C.defra_p2p_collection_sync_versions(
+		s.target(), a.list(versionIDs), C.DefraP2PSyncOptions{identity: id},
+	), "sync_collection_versions")
 	return err
 }
 
@@ -191,9 +176,15 @@ func (s *store) SyncBranchableCollection(
 		return err
 	}
 	o := newOptions(opts...)
+	id, err := s.identity(o.Identity)
+	if err != nil {
+		return err
+	}
 	var a cargs
 	defer a.free()
-	_, err := result(C.p2p_sync_branchable_collection(s.ptr, a.opt(did(o.Identity)), a.s(collectionID)), "sync_branchable_collection")
+	_, err = result(C.defra_p2p_collection_sync_branchable(
+		s.target(), a.s(collectionID), C.DefraP2PSyncOptions{identity: id},
+	), "sync_branchable_collection")
 	return err
 }
 

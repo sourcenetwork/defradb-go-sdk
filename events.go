@@ -2,7 +2,7 @@ package defra
 
 /*
 #include <stdlib.h>
-#include "defra.h"
+#include "defradb.h"
 */
 import "C"
 
@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"time"
+	"unsafe"
 
 	"github.com/ipfs/go-cid"
 	"github.com/sourcenetwork/defradb/event"
@@ -20,26 +21,32 @@ import (
 // ponytail: fixed poll interval; a blocking wait needs a library call (#2476).
 const relayIdle = 10 * time.Millisecond
 
+// relayed are the library events the relay subscribes to, by Go name.
+const relayed = "update,merge-complete,replicator-completed,topic-peer-event,se-artifact-received"
+
 // relay publishes the node's events on a Go bus, polling the library's
 // event subscription.
 type relay struct {
 	bus  event.Bus
-	sub  C.uintptr_t
+	sub  *C.char
 	quit chan struct{}
 	done chan struct{}
 }
 
-// startRelay subscribes to the node's events and relays them until stop.
-func startRelay(ptr C.uintptr_t) (*relay, error) {
-	r := C.create_merge_complete_subscription(ptr)
-	if r.status != 0 {
-		message := C.GoString(r.error)
-		C.defra_free_string(r.error)
+// startRelay subscribes to the node's events as the identity handle ident
+// names (0 for none) and relays them until stop.
+func startRelay(ptr, ident C.uintptr_t) (*relay, error) {
+	var a cargs
+	defer a.free()
+	r := C.defra_event_subscribe(ptr, a.s(relayed), C.DefraEventSubscribeOptions{identity: ident})
+	status, value, message := r.status, C.GoString(r.value), C.GoString(r.error)
+	C.defra_result_free(&r)
+	if status == 1 {
 		return nil, ffiError("events", message)
 	}
 	rl := &relay{
 		bus:  event.NewChannelBus(0, 100),
-		sub:  r.subscription_handle,
+		sub:  C.CString(value),
 		quit: make(chan struct{}),
 		done: make(chan struct{}),
 	}
@@ -55,22 +62,19 @@ func (r *relay) run() {
 			return
 		default:
 		}
-		p := C.poll_subscription(r.sub)
-		switch p.status {
+		p := C.defra_subscription_poll(r.sub)
+		status, value := p.status, C.GoString(p.value)
+		C.defra_result_free(&p)
+		switch status {
 		case 0:
-			raw := C.GoString(p.value)
-			C.defra_free_string(p.value)
-			if msg, ok := goEvent(raw); ok {
+			if msg, ok := goEvent(value); ok {
 				r.bus.Publish(msg)
 			}
 			continue
 		case 2:
-		case 3:
-			return
 		default:
-			if p.error != nil {
-				C.defra_free_string(p.error)
-			}
+			// The subscription ended: the node closed.
+			return
 		}
 		select {
 		case <-r.quit:
@@ -84,14 +88,17 @@ func (r *relay) run() {
 func (r *relay) stop() {
 	close(r.quit)
 	<-r.done
-	_ = C.close_subscription(r.sub)
+	c := C.defra_subscription_close(r.sub)
+	C.defra_result_free(&c)
+	C.free(unsafe.Pointer(r.sub))
 	r.bus.Close()
 }
 
-// goEvent is the Go DefraDB event the library's event JSON describes.
+// goEvent is the Go DefraDB event the library's event JSON describes: an
+// object whose `name` is the Go event name, with the event's fields beside it.
 func goEvent(raw string) (event.Message, bool) {
 	var e struct {
-		Type         string `json:"type"`
+		Name         string `json:"name"`
 		DocID        string `json:"doc_id"`
 		Cid          string `json:"cid"`
 		CollectionID string `json:"collection_id"`
@@ -107,8 +114,8 @@ func goEvent(raw string) (event.Message, bool) {
 		return event.Message{}, false
 	}
 	id, _ := cid.Decode(e.Cid)
-	switch e.Type {
-	case "update":
+	switch event.Name(e.Name) {
+	case event.UpdateName:
 		block, _ := base64.StdEncoding.DecodeString(e.Block)
 		return event.NewMessage(event.UpdateName, event.Update{
 			DocID:        e.DocID,
@@ -118,20 +125,23 @@ func goEvent(raw string) (event.Message, bool) {
 			IsRetry:      e.IsRetry,
 			IsRelay:      e.IsRelay,
 		}), true
-	case "merge_complete":
+	case event.MergeCompleteName:
 		return event.NewMessage(event.MergeCompleteName, event.MergeComplete{Merge: event.Merge{
 			DocID:        e.DocID,
 			ByPeer:       e.ByPeer,
 			Cid:          id,
 			CollectionID: e.CollectionID,
 		}}), true
-	case "topic_peer_event":
+	case event.ReplicatorCompletedName:
+		// Go DefraDB publishes it with no payload.
+		return event.NewMessage(event.ReplicatorCompletedName, nil), true
+	case event.TopicPeerEventName:
 		return event.NewMessage(event.TopicPeerEventName, event.TopicPeerEvent{
 			PeerID:    e.PeerID,
 			Topic:     e.Topic,
 			EventType: e.EventType,
 		}), true
-	case "se_artifact_received":
+	case event.SEArtifactReceivedName:
 		return event.NewMessage(event.SEArtifactReceivedName, event.SEArtifactReceived{DocID: e.DocID}), true
 	}
 	return event.Message{}, false

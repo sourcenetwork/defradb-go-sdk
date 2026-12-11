@@ -496,7 +496,7 @@ func TestStoreMethodsInATransaction(t *testing.T) {
 	}
 }
 
-func TestRemoteDocumentACPOptionsReachTheLibrary(t *testing.T) {
+func TestRemoteDocumentACPIsRefused(t *testing.T) {
 	ctx := context.Background()
 	nb := options.Node()
 	nb.SetDisableAPI(true)
@@ -512,17 +512,17 @@ func TestRemoteDocumentACPOptionsReachTheLibrary(t *testing.T) {
 	err = n.Start(ctx)
 	if err == nil {
 		_ = n.Close(ctx)
-		t.Fatal("a remote document ACP without a signer starts")
+		t.Fatal("a remote document ACP starts")
 	}
-	if !strings.Contains(err.Error(), "vera_signer_key") {
-		t.Fatalf("the library did not get the remote ACP options: %v", err)
+	if !errors.Is(err, ErrNotSupported) {
+		t.Fatalf("a remote document ACP: %v", err)
 	}
 }
 
 func TestP2PManagement(t *testing.T) {
 	ctx := context.Background()
 	listen := func(nb *options.NodeOptionsBuilder) {
-		nb.P2P().SetListenAddresses("/ip4/127.0.0.1/tcp/0").SetEnablePubSub(true)
+		nb.P2P().SetListenAddresses("/ip4/127.0.0.1/tcp/0").SetPrivateKey(newP2PKey(t)).SetEnablePubSub(true)
 	}
 	source, target := start(t, listen, nil), start(t, listen, nil)
 	c := collectionOf(t, source.DB)
@@ -547,11 +547,7 @@ func TestP2PManagement(t *testing.T) {
 		t.Fatalf("p2p collections %v %v", listed, err)
 	}
 
-	addresses, err := target.DB.PeerInfo(ctx)
-	if err != nil || len(addresses) == 0 {
-		t.Fatalf("peer info %v %v", addresses, err)
-	}
-	if err := source.DB.AddReplicator(ctx, addresses[:1], options.AddReplicator().SetCollectionNames([]string{"User"})); err != nil {
+	if err := source.DB.AddReplicator(ctx, mustPeerInfo(t, target)[:1], options.AddReplicator().SetCollectionNames([]string{"User"})); err != nil {
 		t.Fatal(err)
 	}
 	replicators, err := source.DB.ListReplicators(ctx)
@@ -565,7 +561,7 @@ func TestP2PManagement(t *testing.T) {
 		t.Fatalf("replicators after delete %+v %v", replicators, err)
 	}
 
-	if err := target.DB.Connect(ctx, mustPeerInfo(t, source.DB)[:1]); err != nil {
+	if err := target.DB.Connect(ctx, mustPeerInfo(t, source)[:1]); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, func() error { return target.DB.SyncDocuments(ctx, "User", []string{alice.ID().String()}) })
@@ -577,7 +573,7 @@ func TestP2PManagement(t *testing.T) {
 		options.SyncDocuments().SetBlockSyncTimeout(time.Second)); !errors.Is(err, ErrNotSupported) {
 		t.Fatalf("a block sync timeout: %v", err)
 	}
-	if err := target.DB.Disconnect(ctx, mustPeerInfo(t, source.DB)[:1]); err != nil {
+	if err := target.DB.Disconnect(ctx, mustPeerInfo(t, source)[:1]); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -585,7 +581,7 @@ func TestP2PManagement(t *testing.T) {
 func TestSyncBranchableCollection(t *testing.T) {
 	ctx := context.Background()
 	listen := func(nb *options.NodeOptionsBuilder) {
-		nb.P2P().SetListenAddresses("/ip4/127.0.0.1/tcp/0").SetEnablePubSub(true)
+		nb.P2P().SetListenAddresses("/ip4/127.0.0.1/tcp/0").SetPrivateKey(newP2PKey(t)).SetEnablePubSub(true)
 	}
 	source, target := start(t, listen, nil), start(t, listen, nil)
 	sdl := `type Log @branchable { line: String }`
@@ -605,7 +601,7 @@ func TestSyncBranchableCollection(t *testing.T) {
 	if err := logs.AddDocument(ctx, doc); err != nil {
 		t.Fatal(err)
 	}
-	if err := target.DB.Connect(ctx, mustPeerInfo(t, source.DB)[:1]); err != nil {
+	if err := target.DB.Connect(ctx, mustPeerInfo(t, source)[:1]); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, func() error { return target.DB.SyncBranchableCollection(ctx, logs.CollectionID()) })
@@ -614,11 +610,15 @@ func TestSyncBranchableCollection(t *testing.T) {
 	}
 }
 
-func mustPeerInfo(t *testing.T, db *DB) []string {
+// mustPeerInfo is n's pinc addresses, `<id>@<ip:port>`, as peers dial it.
+func mustPeerInfo(t *testing.T, n *Node) []string {
 	t.Helper()
-	addresses, err := db.PeerInfo(context.Background())
-	if err != nil || len(addresses) == 0 {
-		t.Fatalf("peer info %v %v", addresses, err)
+	addresses, err := n.DB.PeerInfo(context.Background())
+	if err != nil || len(addresses) == 0 || n.PeerID() == "" {
+		t.Fatalf("peer info %v %q %v", addresses, n.PeerID(), err)
+	}
+	for i, addr := range addresses {
+		addresses[i] = n.PeerID() + "@" + addr
 	}
 	return addresses
 }

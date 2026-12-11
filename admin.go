@@ -2,7 +2,7 @@ package defra
 
 /*
 #include <stdlib.h>
-#include "defra.h"
+#include "defradb.h"
 */
 import "C"
 
@@ -10,7 +10,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"strconv"
 
 	"github.com/sourcenetwork/defradb/client"
 )
@@ -21,9 +20,11 @@ func (s *store) PrintDump(ctx context.Context) error {
 	if err := s.outsideTxn("PrintDump"); err != nil {
 		return err
 	}
-	var a cargs
-	defer a.free()
-	lines, err := call[[]string](C.print_dump(s.ptr, nil), "print_dump")
+	raw, err := result(C.defra_print_dump(s.target(), C.DefraPrintDumpOptions{}), "print_dump")
+	if err != nil || raw == "" {
+		return err
+	}
+	lines, err := decode[[]string](raw, "print_dump")
 	if err != nil {
 		return err
 	}
@@ -37,12 +38,15 @@ func (s *store) PrintDump(ctx context.Context) error {
 
 // MaxTxnRetries is the attempts a conflicting transaction gets.
 func (d *DB) MaxTxnRetries() int {
-	raw, err := result(C.max_txn_retries(d.ptr), "max_txn_retries")
+	opts, err := call[struct {
+		DB struct {
+			MaxTxnRetries int
+		}
+	}](C.defra_node_options(d.ptr), "max_txn_retries")
 	if err != nil {
 		return 0
 	}
-	retries, _ := strconv.Atoi(raw)
-	return retries
+	return opts.DB.MaxTxnRetries
 }
 
 // PurgeNACState removes every node access control state, as the node's own
@@ -56,9 +60,11 @@ func (d *DB) PurgeNACState(ctx context.Context) error {
 		}
 		return fmt.Errorf("defra: purge_nac_state: %w", client.ErrCanNotStartNACWithoutIdentity)
 	}
-	var a cargs
-	defer a.free()
-	_, err := result(C.purge_nac_state(d.ptr, a.s(d.self.DID())), "purge_nac_state")
+	id, err := d.ids.identityPtr(d.self)
+	if err != nil {
+		return err
+	}
+	_, err = result(C.defra_acp_nac_purge(d.ptr, C.DefraNacOptions{identity: id}), "purge_nac_state")
 	return err
 }
 
