@@ -155,6 +155,9 @@ func (n *Node) Start(ctx context.Context) error {
 	if o.NodeACP.IsEnabled {
 		c.enable_node_acp = 1
 	}
+	if o.EnableDevelopment {
+		c.enable_development = 1
+	}
 	if o.DisableP2P || len(o.P2P.ListenAddresses) == 0 {
 		c.disable_p2p = 1
 	} else {

@@ -405,7 +405,8 @@ func TestNodeIdentityTokenAndSignatures(t *testing.T) {
 }
 
 func TestBackupAndActions(t *testing.T) {
-	source, target := start(t, nil, nil), start(t, nil, nil)
+	dev := func(nb *options.NodeOptionsBuilder) { nb.SetEnableDevelopment(true) }
+	source, target := start(t, dev, nil), start(t, dev, nil)
 	ctx := context.Background()
 	addUser(t, collectionOf(t, source.DB), `{"name": "Alice", "age": 40}`)
 	path := filepath.Join(t.TempDir(), "backup.json")
@@ -642,6 +643,7 @@ func eventually(t *testing.T, op func() error) {
 
 func TestPrintDumpAndNodeSettings(t *testing.T) {
 	n := start(t, func(nb *options.NodeOptionsBuilder) {
+		nb.SetEnableDevelopment(true)
 		nb.DB().SetMaxTxnRetries(7).SetChunkSize(4096)
 	}, nil)
 	if got := n.DB.MaxTxnRetries(); got != 7 {
