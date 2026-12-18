@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -256,6 +257,40 @@ func TestTransactionsAndPurgeByDocIDs(t *testing.T) {
 	discarded.Discard()
 	if got := names(t, n.DB); strings.Contains(got, "Carol") {
 		t.Fatalf("a discarded transaction stores nothing: %s", got)
+	}
+}
+
+func TestPurgeByDocIDsSpansChunks(t *testing.T) {
+	n := start(t, nil, nil)
+	ctx := context.Background()
+	rows := make([]string, 2*purgeChunkSize+2)
+	for i := range rows {
+		rows[i] = fmt.Sprintf(`{"name": "user%d", "age": 7}`, i)
+	}
+	saved := docs(t, collectionOf(t, n.DB), rows...)
+	if err := collectionOf(t, n.DB).(*Collection).SaveManyDocuments(ctx, saved); err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]client.DocID, len(saved)-1)
+	for i := range ids {
+		ids[i] = saved[i+1].ID()
+	}
+	purge := func(ctx context.Context) error {
+		return collectionOf(t, n.DB).(*Collection).PurgeByDocIDs(ctx, ids, true)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := purge(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled purge stops: %v", err)
+	}
+	for range 2 {
+		if err := purge(ctx); err != nil {
+			t.Fatalf("a purge, and one repeated, succeeds: %v", err)
+		}
+		if got := names(t, n.DB); got != `{"User":[{"age":7,"name":"user0"}]}` {
+			t.Fatal(got)
+		}
 	}
 }
 

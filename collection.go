@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/sourcenetwork/defradb/acp/identity"
@@ -289,8 +290,15 @@ func (c *Collection) DeleteDocumentsWithFilter(
 	return &client.DeleteResult{Count: int64(len(ids)), DocIDs: ids}, nil
 }
 
-// PurgeByDocIDs removes docIDs from the node in one transaction; nothing is
-// replicated. The Rust node always removes their history too, unless the
+// purgeChunkSize is how many documents one purge transaction removes. A larger
+// one holds its ownership scans open longer and keeps losing to concurrent
+// writes.
+const purgeChunkSize = 128
+
+// PurgeByDocIDs removes docIDs from the node; nothing is replicated. Like Go
+// DefraDB it commits a chunk at a time, so an error can leave earlier chunks
+// purged and a retry skips them. Inside an explicit transaction it is all one
+// commit. The Rust node always removes their history too, unless the
 // collection is branchable, so pruneHistory has no effect.
 func (c *Collection) PurgeByDocIDs(
 	ctx context.Context,
@@ -299,13 +307,28 @@ func (c *Collection) PurgeByDocIDs(
 	opts ...options.Enumerable[options.TruncateCollectionOptions],
 ) error {
 	o := newOptions(opts...)
-	ids := make([]string, len(docIDs))
-	for i, id := range docIDs {
-		ids[i] = id.String()
-	}
 	id, err := c.st.identity(o.Identity)
 	if err != nil {
 		return err
+	}
+	if c.st.txn != 0 {
+		return c.purgeChunk(id, docIDs)
+	}
+	for chunk := range slices.Chunk(docIDs, purgeChunkSize) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := c.purgeChunk(id, chunk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Collection) purgeChunk(id C.uintptr_t, docIDs []client.DocID) error {
+	ids := make([]string, len(docIDs))
+	for i, docID := range docIDs {
+		ids[i] = docID.String()
 	}
 	var a cargs
 	defer a.free()
